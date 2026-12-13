@@ -18,6 +18,18 @@ Expect **12 XCTest cases with zero failures and zero skips**. Each case creates 
 | [Page history and export](Tests/DataIntegrity/PageIntegrityTests.swift) | 1 | After inserting, duplicating, moving and deleting pages, undo and redo survive reopening. Page IDs, ink, the cover and the rendered PDF agree. |
 | [Two windows](Tests/DataIntegrity/WindowPublicationTests.swift) | 1 | Reopening a notebook while another session saves its reading position preserves both positions, the ink and a single copy of the notebook. |
 
+## Concurrent ZIP extraction
+
+Run the [ZIP regression test](Tools/check_zip_concurrency.py) with Python 3.9 or later, a C compiler and zlib development headers.
+
+```sh
+python3 -B Tools/check_zip_concurrency.py
+```
+
+The test builds the C library in a temporary directory and calls `ng_unzip` directly. For each of Stored and Deflate, Python first verifies eight distinct 8 MiB payloads and their CRCs. Expect 8/8 serial and 16/16 parallel calls per method, with zero CRC failures and zero incorrect outputs. Each parallel round starts eight workers together and checks the extracted bytes against the original SHA-256 digests in separate directories.
+
+The test also covers mixed archives, cancellation during a write, path traversal, the extraction budget and invalid CRCs. It runs separately from the 12 Swift tests.
+
 ## Scope
 
 These tests exercise the storage and rendering engines. Reopening uses a new store instance, sometimes with an empty index. The migration test reconstructs the version 4 catalog failure in a temporary database and verifies recovery through schema version 32. It covers one migration path.

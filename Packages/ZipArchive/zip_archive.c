@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include <zlib.h>
 
+#define NG_BUFFER_SIZE (256U * 1024U)
 #define NG_MAX_ENTRIES 20000
 #define NG_MAX_NAME 1024
 #define NG_MAX_DEPTH 64
@@ -117,7 +118,8 @@ typedef struct {
 static int extract_entry(const uint8_t *file, uint64_t file_size, const uint8_t *central,
                          size_t name_len, size_t extra_len, uint32_t flags, uint16_t method,
                          uint64_t compressed, uint64_t uncompressed, uint64_t local_offset,
-                         uint32_t expected_crc, const char *name, const char *destination, char **err) {
+                         uint32_t expected_crc, const char *name, const char *destination, char **err,
+                         uint8_t *out, ng_cancel_check cancelled, void *context) {
     if (local_offset > file_size || file_size - local_offset < 30) { set_error(err, "ZIP 条目偏移无效"); return -1; }
     const uint8_t *local = file + local_offset;
     if (rd32(local) != 0x04034b50) { set_error(err, "ZIP 本地头损坏"); return -1; }
@@ -137,13 +139,14 @@ static int extract_entry(const uint8_t *file, uint64_t file_size, const uint8_t 
     uint64_t produced = 0;
     uLong crc = crc32(0L, Z_NULL, 0);
     int result = 0;
-    static uint8_t out[262144];
+
 
     if (method == 0) {
         if (compressed != uncompressed) { set_error(err, "ZIP 存储条目大小不符"); result = -1; }
         uint64_t offset = 0;
         while (result == 0 && offset < compressed) {
-            size_t chunk = (size_t)((compressed - offset) > sizeof(out) ? sizeof(out) : (compressed - offset));
+            if (cancelled && cancelled(context)) { result = -1; break; }
+            size_t chunk = (size_t)((compressed - offset) > NG_BUFFER_SIZE ? NG_BUFFER_SIZE : (compressed - offset));
             memcpy(out, input + offset, chunk);
             crc = crc32(crc, out, (uInt)chunk);
             if (write_all(fd, out, chunk) != 0) { set_error(err, "写入 ZIP 文件失败"); result = -1; }
@@ -156,6 +159,7 @@ static int extract_entry(const uint8_t *file, uint64_t file_size, const uint8_t 
         uint64_t offset = 0;
         int done = 0;
         while (result == 0 && !done) {
+            if (cancelled && cancelled(context)) { result = -1; break; }
             if (zs.avail_in == 0 && offset < compressed) {
                 size_t chunk = (size_t)((compressed - offset) > (1U << 20) ? (1U << 20) : (compressed - offset));
                 zs.next_in = (Bytef *)(input + offset);
@@ -163,10 +167,10 @@ static int extract_entry(const uint8_t *file, uint64_t file_size, const uint8_t 
                 offset += chunk;
             }
             zs.next_out = out;
-            zs.avail_out = (uInt)sizeof(out);
+            zs.avail_out = (uInt)NG_BUFFER_SIZE;
             uInt before = zs.avail_in;
             int ret = inflate(&zs, Z_NO_FLUSH);
-            size_t made = sizeof(out) - zs.avail_out;
+            size_t made = NG_BUFFER_SIZE - zs.avail_out;
             if (made) {
                 crc = crc32(crc, out, (uInt)made);
                 if (write_all(fd, out, made) != 0) { set_error(err, "写入 ZIP 文件失败"); result = -1; break; }
@@ -193,7 +197,13 @@ static int extract_entry(const uint8_t *file, uint64_t file_size, const uint8_t 
 }
 
 int ng_unzip(const char *zip_path, const char *destination, unsigned long long max_bytes, char **error_message) {
+    return ng_unzip_cancellable(zip_path, destination, max_bytes, NULL, NULL, error_message);
+}
+
+int ng_unzip_cancellable(const char *zip_path, const char *destination, unsigned long long max_bytes,
+                         ng_cancel_check cancelled, void *context, char **error_message) {
     if (error_message) *error_message = NULL;
+    if (cancelled && cancelled(context)) return -1;
     if (!zip_path || !destination) { set_error(error_message, "缺少 ZIP 路径"); return -1; }
     int fd = open(zip_path, O_RDONLY);
     if (fd < 0) { set_error(error_message, "无法读取 ZIP"); return -1; }
@@ -205,6 +215,8 @@ int ng_unzip(const char *zip_path, const char *destination, unsigned long long m
     if (file == MAP_FAILED) { close(fd); set_error(error_message, "无法映射 ZIP 文件"); return -1; }
 
     int result = 0;
+    uint8_t *out = malloc(NG_BUFFER_SIZE);
+    if (!out) { set_error(error_message, "内存不足"); result = -1; goto done; }
     uint64_t cd_offset = 0, cd_size = 0, count = 0;
     size_t tail = (size_t)(file_size > 65557 ? 65557 : file_size);
     const uint8_t *tailp = file + file_size - tail;
@@ -236,6 +248,7 @@ int ng_unzip(const char *zip_path, const char *destination, unsigned long long m
     limiter lim = { 0, max_bytes < NG_MAX_TOTAL ? max_bytes : NG_MAX_TOTAL, 0 };
     uint64_t cursor = cd_offset, end = cd_offset + cd_size;
     for (uint64_t index = 0; index < count; index++) {
+        if (cancelled && cancelled(context)) { result = -1; break; }
         if (cursor > end || end - cursor < 46 || rd32(file + cursor) != 0x02014b50) { result = -1; set_error(error_message, "ZIP 中央目录条目损坏"); break; }
         const uint8_t *c = file + cursor;
         uint32_t flags = rd16(c + 8), method = rd16(c + 10), crc = rd32(c + 16);
@@ -293,13 +306,14 @@ int ng_unzip(const char *zip_path, const char *destination, unsigned long long m
             if (lim.total > lim.max_total) { result = -1; set_error(error_message, "ZIP 解压总量超过限制"); break; }
             if (++lim.count > NG_MAX_ENTRIES) { result = -1; set_error(error_message, "ZIP 文件过多"); break; }
             if (extract_entry(file, file_size, c, name_len, extra_len, flags, (uint16_t)method,
-                              compressed, uncompressed, local_offset, crc, clean, destination, error_message) != 0) {
+                              compressed, uncompressed, local_offset, crc, clean, destination, error_message, out, cancelled, context) != 0) {
                 result = -1; break;
             }
         }
         cursor += 46 + name_len + extra_len + comment_len;
     }
 done:
+    free(out);
     munmap((void *)file, (size_t)file_size);
     close(fd);
     return result;
