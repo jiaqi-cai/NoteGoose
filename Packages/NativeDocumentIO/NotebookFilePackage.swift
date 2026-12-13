@@ -216,7 +216,9 @@ extension NotebookFilePackage {
     /// resource or change page structure. Also handles a reading-anchor-only save.
     package static func update(_ previous: State, at folder: URL, pages: [CommittedPage], revision: Int,
                                cues: [AudioCue]?, writer: UUID, position: ReadingPosition?,
-                               pageInkClocks:[String:Data]? = nil, inkClock:Data? = nil) throws -> State {
+                               pageInkClocks:[String:Data]? = nil, inkClock:Data? = nil,
+                               imageSource:((String)->URL)? = nil,
+                               audio:[DocumentAudio]? = nil, audioSource:((String)->URL)? = nil) throws -> State {
         let blobs = try objects(folder), encoder = PropertyListEncoder()
         try verifyObjects(previous,in:folder)
         encoder.outputFormat = .binary
@@ -236,6 +238,41 @@ extension NotebookFilePackage {
                 try NativePackage.publish(to:target,syncParent:false) { try $0.write(contentsOf:data) }
             }
             manifest.entries[i] = entry
+        }
+        if let imageSource {
+            var known = Set(manifest.entries.filter { $0.kind == .image }.map(\.sha256))
+            for page in pages {
+                for image in page.images {
+                    let hash = image.resource.hash
+                    guard !known.contains(hash) else { continue }
+                    let source = imageSource(hash)
+                    guard let size = try? source.resourceValues(forKeys:[.fileSizeKey]).fileSize, size > 0 else {
+                        throw NativePackage.invalid
+                    }
+                    let entry = NativePackage.Entry(kind:.image,key:hash,sha256:hash,size:size)
+                    let target = blobs.appendingPathComponent(hash)
+                    try copy(entry,from:source,to:target)
+                    manifest.entries.append(entry)
+                    known.insert(hash)
+                }
+            }
+        }
+        if let audio {
+            manifest.audio = audio.isEmpty ? nil : audio
+            let live = Set(audio.map(\.resource.hash))
+            manifest.entries.removeAll { $0.kind == .audio && !live.contains($0.sha256) }
+            var known = Set(manifest.entries.filter { $0.kind == .audio }.map(\.sha256))
+            for clip in audio where !known.contains(clip.resource.hash) {
+                guard let audioSource else { throw NativePackage.invalid }
+                let source = audioSource(clip.resource.hash)
+                guard let size = try? source.resourceValues(forKeys:[.fileSizeKey]).fileSize, size > 0 else {
+                    throw NativePackage.invalid
+                }
+                let entry = NativePackage.Entry(kind:.audio,key:clip.resource.hash,sha256:clip.resource.hash,size:size)
+                try copy(entry,from:source,to:blobs.appendingPathComponent(clip.resource.hash))
+                manifest.entries.append(entry)
+                known.insert(clip.resource.hash)
+            }
         }
         if let pageInkClocks {
             manifest.pageInkClocks = pageInkClocks.isEmpty ? nil : try writeClocks(pageInkClocks,in:blobs)

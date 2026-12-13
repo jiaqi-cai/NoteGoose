@@ -312,7 +312,7 @@ class InkSVGTests(unittest.TestCase):
         p["layerOrder"] = [dict(kind="ink", id=uid())] * 2
         self.save(p)
         self.rejected()
-        self.save(page(), version=15)
+        self.save(page(), version=16)
         self.rejected()
         p = page()
         p["strokes"] = [stroke(rotation=0.1)]

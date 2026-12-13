@@ -2,7 +2,7 @@
 
 **Your notes should outlive the app.** You can read, edit and rebuild an individual notebook independently. You can also extract the original PDFs, stored images and audio, page order, text, stroke samples and vector outlines separately. A compatible implementation can do all of this without launching NoteGoose, contacting a server or obtaining a decryption key.
 
-This specification covers files written by NoteGoose 0.3.1 (build 5). The container signature uses version 1. Notebook manifests support versions 1 through 14. In the sample library backup, the SQLite schema versions are 32 for notebook content and 3 for reading state. These versions are independent. Readers and writers should first verify the file signature, manifest version and resource digests. Start with a copy of your document.
+This specification covers files written by NoteGoose 0.4 (build 6). The container signature uses version 1. Notebook manifests support versions 1 through 15. In the sample library backup, the SQLite schema versions are 32 for notebook content and 3 for reading state. These versions are independent. Readers and writers should first verify the file signature, manifest version and resource digests. Start with a copy of your document.
 
 [Ink, coordinates and SVG](docs/format/INK.md) · [Library backups, databases and queries](docs/format/BACKUP.md) · [Two hand-written JSON files](Examples/Hello/)
 
@@ -94,7 +94,7 @@ The signature consists of the 16 ASCII bytes of `NOTEGOOSELIBRARY` followed by a
 
 | Key | Type and rules |
 | --- | --- |
-| `version` | Integer feature version from 1 through 14. Choose it using the table below. |
+| `version` | Integer feature version from 1 through 15. Choose it using the table below. |
 | `revision` | Current revision, an integer from 0 through 2⁶³−2. Never use this value to count strokes or decide whether another writer’s changes conflict. |
 | `document` | A `Notebook` dictionary, described in the next section |
 | `entries` | An array of `Entry` records whose order determines the payload order |
@@ -118,7 +118,7 @@ When writing a complete notebook, the app emits all pages first, followed by thr
 
 ### Choosing the manifest version
 
-Use the highest version required by any feature present. The current decoder supports versions 1 through 14. Track the manifest version independently of the brush version, text layout version, SQLite schema version and final byte of the container signature.
+Use the highest version required by any feature present. The current decoder supports versions 1 through 15. Track the manifest version independently of the brush version, text layout version, SQLite schema version and final byte of the container signature.
 
 | Minimum version | Feature or condition |
 | ---: | --- |
@@ -136,6 +136,7 @@ Use the highest version required by any feature present. The current decoder sup
 | 12 | A text box has layoutVersion 4 |
 | 13 | A stroke, shape or text box uses a custom `#RRGGBB` value for InkColor |
 | 14 | The working manifest carries `pageInkClocks` instead of the legacy `inkClock` |
+| 15 | A page clock uses `{strokes, objects}` and hybrid logical timestamps |
 
 When `--from-json` encounters a custom color, it automatically raises a supported earlier manifest version to v13. A working package with per-page clock objects uses v14. With preset colors alone, it preserves the input version. When reading a binary notebook, the tools reject custom colors in v1 through v12 and stop. Readers that support only v12 or earlier cannot open notebooks with custom colors.
 
@@ -216,9 +217,9 @@ The Python source code in `Tools/` is licensed under the [Mozilla Public License
 
 ## Ink synchronization
 
-The optional merge metadata belongs to a working package. The page objects contain the complete visible ink. The metadata describes how to reconcile concurrent versions. A v0.2 file stores one binary plist in `inkClock`. A v0.3 file stores one immutable object per page and lists `{sha256, size}` under `pageInkClocks`; manifest version 14 marks this layout, so a v0.2 app rejects the file instead of ignoring the clock. New writers do not emit `inkClock`. The extractor preserves the original manifest in `manifest.plist`, omits both clock fields from editable JSON, and ignores the clock objects because they are not in the entry list. Exchange files omit them.
+The optional merge metadata belongs to a working package. The page objects contain the complete visible document. A v0.2 file stores one binary plist in `inkClock`. A v0.3 file stores one immutable object per page and lists `{sha256, size}` under `pageInkClocks`; manifest version 14 marks that layout. Version 15 changes each page clock object to `{strokes, objects}` and adds hybrid-logical timestamps. An older app rejects the newer version instead of ignoring the clock. New writers do not emit `inkClock`. The extractor preserves the original manifest in `manifest.plist`, omits both clock fields from editable JSON, and ignores the clock objects because they are not in the entry list. Exchange files omit them.
 
-For `inkClock`, the outer plist array alternates page UUIDs and their registers. For `pageInkClocks`, each object is one page register. Each register array alternates an original stroke UUID and a dictionary. Group partial-erase fragments under their original `fragmentOf` UUID. Each dictionary holds the following fields.
+For `inkClock`, the outer plist array alternates page UUIDs and their registers. For `pageInkClocks`, each v15 object is one page archive with a `strokes` register and an `objects` register. Each stroke register array alternates an original stroke UUID and a dictionary. Group partial-erase fragments under their original `fragmentOf` UUID. Each object register key is `image:<uuid>`, `shape:<uuid>`, `text:<uuid>`, `order` or `locks`. The special page UUID `00000000-0000-0000-0000-00000000A0D0` holds `clip:<uuid>` and `cue:<uuid>`. Each dictionary holds the following fields.
 
 | Field | Meaning |
 |---|---|
@@ -227,5 +228,6 @@ For `inkClock`, the outer plist array alternates page UUIDs and their registers.
 | `visibility` | Starts at zero. An erase advances it to an odd number and an explicit restoration advances it to the next even number. |
 | `hash` | SHA-256 bytes of the ordered family encoded as a Swift JSON array with sorted keys and unescaped slashes. An empty byte string is a deletion marker. |
 | `parent?` | Previous family hash for an edit or restoration. |
+| `time?` | Hybrid logical time in milliseconds. Zero means a clock written before v15. A larger value wins after visibility; generation, hash and UUID break ties. |
 
-A greater visibility counter wins, then a greater generation, then the lexicographically greater hash. A missing entry alone cannot erase ink. The app keeps disputed states in its version history. Independent editors should create a new exchange snapshot rather than reuse stale merge metadata. The reference implementation is in `Packages/Persistence/LiveInk.swift`.
+A greater visibility counter wins, then a greater hybrid logical time, then a greater generation, then the lexicographically greater hash. Objects with equal versions are identical; if the hashes differ, one deterministic winner is published and the other page state remains in version history. A missing entry alone cannot erase ink. The app keeps disputed states in its version history. Images, audio and linked objects merge per object; concurrent changes to the same object use the timestamp and deterministic tie-break. Independent editors should create a new exchange snapshot rather than reuse stale merge metadata. The reference implementation is in `Packages/Persistence/LiveInk.swift`.

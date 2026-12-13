@@ -220,7 +220,7 @@ class PortableFormat(unittest.TestCase):
         manifest = read(self.src / "manifest.json")
         page = read(self.src / "pages/000001.json")
         for version, color in ((1, "#11223344"), (13, "#112233\n"), (True, "#112233"),
-                               (0, "#112233"), (15, "#112233")):
+                               (0, "#112233"), (16, "#112233")):
             with self.subTest(version=version, color=color):
                 page["shapes"][0]["color"] = color
                 save(self.src / "pages/000001.json", page)
@@ -285,7 +285,7 @@ class PortableFormat(unittest.TestCase):
 
     def test_manifest_and_references(self):
         baseline, body = split(STREAM, ng.EXPORT)
-        for key, val in [("version", 15), ("revision", True), ("revision", -1),
+        for key, val in [("version", 16), ("revision", True), ("revision", -1),
                          ("revision", 2**63 - 1), ("version", 0)]:
             self.reject(assemble(ng.EXPORT, {**baseline, key: val}, body))
         for key, val in [("size", True), ("size", ng.MAX_PAGE+1), ("key", "../bad"), ("kind", "external")]:

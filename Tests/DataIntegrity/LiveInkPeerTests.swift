@@ -321,8 +321,8 @@ extension LiveInkTests {
         XCTAssertNotNil(archive.binding)
         let note = Notebook(title:"Large",sourceHash:nil,pages:pages)
         let decoded = try await store.decodeClock(archive.binding,note:note)
-        XCTAssertEqual(decoded.count,200)
-        XCTAssertEqual(decoded.values.reduce(0,{ $0+$1.count }),200_000)
+        XCTAssertEqual(decoded.strokes.count,200)
+        XCTAssertEqual(decoded.strokes.values.reduce(0,{ $0+$1.count }),200_000)
 
         let folder = root.appendingPathComponent("Large.notegoose")
         let snapshot = DocumentSnapshot(document:note,revision:0,
@@ -333,18 +333,18 @@ extension LiveInkTests {
                                           audio:{ _ in URL(fileURLWithPath:"/nonexistent") },
                                           pageInkClocks:archive.pages)
         let state = try NotebookFilePackage.read(folder)
-        XCTAssertEqual(state.manifest.version,14)
+        XCTAssertEqual(state.manifest.version,15)
         XCTAssertNil(state.manifest.inkClock)
         XCTAssertEqual(state.manifest.pageInkClocks?.count,200)
         let clocks = try NotebookFilePackage.readClocks(state.manifest,in:folder)
         XCTAssertEqual(clocks?.count,200)
     }
 
-    private func imageFixture(_ root:URL) throws -> ImageSource {
-        let url = root.appendingPathComponent("merge.png")
+    private func imageFixture(_ root:URL, name:String = "a", red:CGFloat = 0.1, green:CGFloat = 0.4) throws -> ImageSource {
+        let url = root.appendingPathComponent("merge-\(name).png")
         let canvas = try XCTUnwrap(CGContext(data:nil,width:32,height:20,bitsPerComponent:8,
             bytesPerRow:128,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.noneSkipLast.rawValue))
-        canvas.setFillColor(red:0.1,green:0.4,blue:0.9,alpha:1)
+        canvas.setFillColor(red:red,green:green,blue:0.9,alpha:1)
         canvas.fill(CGRect(x:0,y:0,width:32,height:20))
         let png = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL,"public.png" as CFString,1,nil))
         CGImageDestinationAddImage(png,try XCTUnwrap(canvas.makeImage()),nil)
@@ -353,7 +353,7 @@ extension LiveInkTests {
     }
 
     private func audioFixture(_ root:URL) throws -> PreparedAudio {
-        let file = root.appendingPathComponent("merge.wav")
+        let file = root.appendingPathComponent("merge-\(UUID().uuidString).wav")
         let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate:16000,channels:1))
         try autoreleasepool {
             let writer = try AVAudioFile(forWriting:file,settings:format.settings)
@@ -409,10 +409,83 @@ extension LiveInkTests {
         XCTAssertEqual(snap.cues.count,1)
         let cold = try NotebookStore(root:base.appendingPathComponent("C"))
         let reopened = try await cold.openWorkingFile(first,external:true){_ in []}
+        print("STEP5",reopened.id)
         let frozen = try await cold.snapshot(reopened.id)
         XCTAssertEqual(frozen.pages[0].images,[picture])
         XCTAssertEqual(frozen.audio.count,1)
         XCTAssertEqual(frozen.pages[0].strokes.count,3)
+    }
+
+    func testDifferentImagesAndRecordingsOnBothSidesAreUnioned() async throws {
+        let base = try NativePackage.directory()
+        defer { try? FileManager.default.removeItem(at:base) }
+        let cloud = base.appendingPathComponent("One/com~apple~CloudDocs")
+        try FileManager.default.createDirectory(at:cloud,withIntermediateDirectories:true)
+        let a = try NotebookStore(root:base.appendingPathComponent("A"))
+        let doc = try await a.createBlank(title:"Union")
+        let page = doc.pages[0]
+        let first = try await a.createWorkingFile(doc.id,in:cloud,external:true)
+        let second = base.appendingPathComponent("Two/com~apple~CloudDocs/Union.notegoose")
+        try FileManager.default.createDirectory(at:second.deletingLastPathComponent(),withIntermediateDirectories:true)
+        try FileManager.default.copyItem(at:first,to:second)
+        let b = try NotebookStore(root:base.appendingPathComponent("B"))
+        _ = try await b.openWorkingFile(second,external:true){_ in []}
+        let imageA = try imageFixture(base,name:"a",red:0.1,green:0.4)
+        let imageB = try imageFixture(base,name:"b",red:0.9,green:0.1)
+        let pageA = try PageImage.placed(imageA.resource,at:Point(20,20),on:page.mapping)
+        let pageB = try PageImage.placed(imageB.resource,at:Point(90,50),on:page.mapping)
+        _ = try await a.edit(doc,.insertImage(page:page.id,object:pageA),image:imageA)
+        _ = try await b.edit(doc,.insertImage(page:page.id,object:pageB),image:imageB)
+        let audioA = try audioFixture(base), audioB = try audioFixture(base)
+        _ = try await a.edit(doc,.attachAudio(page:page.id,clip:audioA.clip),audio:audioA)
+        _ = try await b.edit(doc,.attachAudio(page:page.id,clip:audioB.clip),audio:audioB)
+        try await a.saveWorkingFile(doc.id)
+        try await b.saveWorkingFile(doc.id)
+        try FileManager.default.removeItem(at:first)
+        try FileManager.default.copyItem(at:second,to:first)
+        _ = try await a.refreshExternalInk(doc.id)
+        let snap = try await a.snapshot(doc.id)
+        XCTAssertEqual(Set(snap.pages[0].images.map(\.resource.hash)),Set([imageA.resource.hash,imageB.resource.hash]))
+        XCTAssertEqual(Set(snap.audio.map(\.resource.hash)),Set([audioA.clip.resource.hash,audioB.clip.resource.hash]))
+        let cold = try NotebookStore(root:base.appendingPathComponent("C"))
+        let reopened = try await cold.openWorkingFile(first,external:true){_ in []}
+        print("STEP5",reopened.id)
+        let frozen = try await cold.snapshot(reopened.id)
+        XCTAssertEqual(Set(frozen.pages[0].images.map(\.resource.hash)),Set([imageA.resource.hash,imageB.resource.hash]))
+        XCTAssertEqual(Set(frozen.audio.map(\.resource.hash)),Set([audioA.clip.resource.hash,audioB.clip.resource.hash]))
+    }
+
+    func testConcurrentImageEditsUseHLCAndKeepAVersion() async throws {
+        let base = try NativePackage.directory()
+        defer { try? FileManager.default.removeItem(at:base) }
+        let cloud = base.appendingPathComponent("One/com~apple~CloudDocs")
+        try FileManager.default.createDirectory(at:cloud,withIntermediateDirectories:true)
+        let a = try NotebookStore(root:base.appendingPathComponent("A"))
+        let doc = try await a.createBlank(title:"Image")
+        let page = doc.pages[0]
+        let image = try imageFixture(base)
+        let picture = try PageImage.placed(image.resource,at:Point(40,40),on:page.mapping)
+        _ = try await a.edit(doc,.insertImage(page:page.id,object:picture),image:image)
+        let first = try await a.createWorkingFile(doc.id,in:cloud,external:true)
+        let second = base.appendingPathComponent("Two/com~apple~CloudDocs/Image.notegoose")
+        try FileManager.default.createDirectory(at:second.deletingLastPathComponent(),withIntermediateDirectories:true)
+        try FileManager.default.copyItem(at:first,to:second)
+        let b = try NotebookStore(root:base.appendingPathComponent("B"))
+        _ = try await b.openWorkingFile(second,external:true){_ in []}
+        let ref = LayerRef(.image,picture.id)
+        _ = try await a.edit(doc,.moveObjects(page:page.id,refs:[ref],delta:Point(-5,-5)))
+        _ = try await b.edit(doc,.moveObjects(page:page.id,refs:[ref],delta:Point(20,20)))
+        try await a.saveWorkingFile(doc.id)
+        try await b.saveWorkingFile(doc.id)
+        try FileManager.default.removeItem(at:first)
+        try FileManager.default.copyItem(at:second,to:first)
+        _ = try await a.refreshExternalInk(doc.id)
+        let moved = try await a.snapshot(doc.id)
+        XCTAssertEqual(moved.pages[0].images.count,1)
+        XCTAssertEqual(moved.pages[0].images[0].id,picture.id)
+        XCTAssertTrue(moved.pages[0].images[0].frame != picture.frame)
+        let versions = try await a.versions(of:doc.id)
+        XCTAssertFalse(versions.isEmpty)
     }
 
     func testLegacySingleBlobClockStillDecodes() async throws {
@@ -423,6 +496,6 @@ extension LiveInkTests {
         let legacy = try PropertyListEncoder().encode([page.id:[stroke:stamp]])
         let store = try NotebookStore(root:try NativePackage.directory())
         let decoded = try await store.decodeClock(legacy,note:note)
-        XCTAssertEqual(decoded[page.id]?[stroke],stamp)
+        XCTAssertEqual(decoded.strokes[page.id]?[stroke],stamp)
     }
 }
