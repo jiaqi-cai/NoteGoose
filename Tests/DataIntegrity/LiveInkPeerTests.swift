@@ -488,6 +488,35 @@ extension LiveInkTests {
         XCTAssertFalse(versions.isEmpty)
     }
 
+    func testImageDeletionPropagatesWhileInkIsAdded() async throws {
+        let base = try NativePackage.directory()
+        defer { try? FileManager.default.removeItem(at:base) }
+        let cloud = base.appendingPathComponent("One/com~apple~CloudDocs")
+        try FileManager.default.createDirectory(at:cloud,withIntermediateDirectories:true)
+        let a = try NotebookStore(root:base.appendingPathComponent("A"))
+        let doc = try await a.createBlank(title:"Delete")
+        let page = doc.pages[0]
+        let image = try imageFixture(base)
+        let picture = try PageImage.placed(image.resource,at:Point(40,40),on:page.mapping)
+        _ = try await a.edit(doc,.insertImage(page:page.id,object:picture),image:image)
+        let first = try await a.createWorkingFile(doc.id,in:cloud,external:true)
+        let second = base.appendingPathComponent("Two/com~apple~CloudDocs/Delete.notegoose")
+        try FileManager.default.createDirectory(at:second.deletingLastPathComponent(),withIntermediateDirectories:true)
+        try FileManager.default.copyItem(at:first,to:second)
+        let b = try NotebookStore(root:base.appendingPathComponent("B"))
+        _ = try await b.openWorkingFile(second,external:true){_ in []}
+        _ = try await a.edit(doc,.deleteObjects(page:page.id,refs:[LayerRef(.image,picture.id)]))
+        try await b.append(mark(100),to:page.id)
+        try await a.saveWorkingFile(doc.id)
+        try await b.saveWorkingFile(doc.id)
+        try FileManager.default.removeItem(at:first)
+        try FileManager.default.copyItem(at:second,to:first)
+        _ = try await a.refreshExternalInk(doc.id)
+        let result = try await a.snapshot(doc.id)
+        XCTAssertTrue(result.pages[0].images.isEmpty)
+        XCTAssertEqual(result.pages[0].strokes.count,1)
+    }
+
     func testLegacySingleBlobClockStillDecodes() async throws {
         let page = NotePage(mapping:try PageMapping(crop:PageBox(x:0,y:0,width:600,height:800)),sourceIndex:nil)
         let note = Notebook(title:"Legacy",sourceHash:nil,pages:[page])

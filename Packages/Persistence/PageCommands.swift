@@ -938,3 +938,23 @@ extension NotebookStore {
         return ids
     }
 }
+
+extension NotebookStore {
+    /// Objects removed by a local delete operation after the published
+    /// checkpoint. Used to create tombstones when no object clock existed yet.
+    func deletedObjects(document:UUID, page:UUID, since:Int) throws -> [LayerRef] {
+        let rows = try db.query("""
+            SELECT detail FROM operations
+            WHERE doc=? AND revision>? AND command='deleteObjects' AND target=?
+            """,[.text(document.uuidString),.int(Int64(since)),.text(page.uuidString)]) { Database.data($0) }
+        var refs = [LayerRef]()
+        for data in rows {
+            guard let operation = try? decoder.decode(PageOperation.self,from:data),
+                  let inverse = operation.inverse else { continue }
+            if case let .objects(p,_,install,_) = inverse, p == page {
+                refs.append(contentsOf:install.map(\.ref))
+            }
+        }
+        return refs
+    }
+}

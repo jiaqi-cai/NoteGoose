@@ -167,7 +167,7 @@ extension NotebookStore {
     }
 
     private func objectValues(_ objects:[String:Data], prior:PageObjects, local:Bool,
-                              now: inout Int64) throws -> PageObjects {
+                              deleted:Set<String> = [], now: inout Int64) throws -> PageObjects {
         var records = prior
         for (key,data) in objects {
             let hash = Data(SHA256.hash(data:data))
@@ -175,7 +175,8 @@ extension NotebookStore {
                 if old.hash == hash { continue }
                 guard local else { throw NativePackage.invalid }
                 records[key] = InkStamp(position:old.position,generation:old.generation+1,hash:hash,
-                                        parent:old.hash,visibility:old.visibility,time:nextTime(&now))
+                                        parent:old.hash,visibility:old.hash.isEmpty ? old.visibility+1 : old.visibility,
+                                        time:nextTime(&now))
             } else {
                 guard local || prior.isEmpty else { throw NativePackage.invalid }
                 records[key] = InkStamp(position:0,generation:0,hash:hash,
@@ -186,6 +187,12 @@ extension NotebookStore {
             guard local else { throw NativePackage.invalid }
             records[key] = InkStamp(position:old.position,generation:old.generation+1,hash:Data(),
                                     parent:old.hash,visibility:old.visibility+1,time:nextTime(&now))
+        }
+        for key in deleted where objects[key] == nil {
+            let old = records[key]
+            records[key] = InkStamp(position:old?.position ?? 0,generation:(old?.generation ?? 0)+1,
+                                    hash:Data(),parent:old?.hash ?? Data(),visibility:(old?.visibility ?? 0)+1,
+                                    time:nextTime(&now))
         }
         guard records.values.allSatisfy({ $0.valid() }) else { throw NativePackage.invalid }
         return records
@@ -206,6 +213,19 @@ extension NotebookStore {
             }
             clock[key] = other
         }
+    }
+
+    private func objectKey(_ ref:LayerRef) -> String? {
+        switch ref.kind {
+        case .image: return "image:"+ref.id.uuidString
+        case .shape: return "shape:"+ref.id.uuidString
+        case .text: return "text:"+ref.id.uuidString
+        case .ink: return nil
+        }
+    }
+
+    private func locallyDeletedObjects(_ doc:UUID, page:UUID, since:Int) throws -> Set<String> {
+        Set(try deletedObjects(document:doc,page:page,since:since).compactMap { objectKey($0) })
     }
 
     private func pageObjects(_ page:CommittedPage) throws -> [String:Data] {
@@ -267,8 +287,8 @@ extension NotebookStore {
 
     private func mergeObjectMap(local:[String:Data], remote:[String:Data], peer:[String:Data]?,
                                 prior:PageObjects, remoteClock:PageObjects, peerClock:PageObjects,
-                                now: inout Int64) throws -> (content:[String:Data],clock:PageObjects,preserve:Bool) {
-        var merged = try objectValues(local,prior:prior,local:true,now:&now)
+                                deleted:Set<String> = [], now: inout Int64) throws -> (content:[String:Data],clock:PageObjects,preserve:Bool) {
+        var merged = try objectValues(local,prior:prior,local:true,deleted:deleted,now:&now)
         let remoteValues = try objectValues(remote,prior:remoteClock,local:false,now:&now)
         var preserve = false
         try joinObjects(remoteValues,into:&merged,preserve:&preserve)
@@ -310,6 +330,11 @@ extension NotebookStore {
         images.sort { $0.id.uuidString < $1.id.uuidString }
         shapes.sort { $0.id.uuidString < $1.id.uuidString }
         texts.sort { $0.id.uuidString < $1.id.uuidString }
+        var live = Set(images.map { LayerRef(.image,$0.id) })
+        live.formUnion(shapes.map { LayerRef(.shape,$0.id) })
+        live.formUnion(texts.map { LayerRef(.text,$0.id) })
+        order = order.filter { $0.kind == .ink || live.contains($0) }
+        locks = locks.filter { $0.kind == .ink || live.contains($0) }
         return CommittedPage(page:here.page,strokes:strokes,textBoxes:texts,images:images,shapes:shapes,
                              layerOrder:order,lockedRefs:locks)
     }
@@ -632,10 +657,13 @@ extension NotebookStore {
             let rows = localValues.rows
             if !localValues.clock.isEmpty { combined[page.id] = localValues.clock }
             let peerObjects = try peer?.rows[page.id].map { try pageObjects($0) }
-            let objectMerge = try mergeObjectMap(local:try pageObjects(here),remote:try pageObjects(there),
+            let localObjects = try pageObjects(here), remoteObjects = try pageObjects(there)
+            let deletedObjects = try locallyDeletedObjects(id,page:page.id,since:binding.revision)
+            let objectMerge = try mergeObjectMap(local:localObjects,remote:remoteObjects,
                                                  peer:peerObjects,prior:prior.objects[page.id] ?? [:],
                                                  remoteClock:remote.objects[page.id] ?? [:],
-                                                 peerClock:other.objects[page.id] ?? [:],now:&now)
+                                                 peerClock:other.objects[page.id] ?? [:],
+                                                 deleted:deletedObjects,now:&now)
             preserve = preserve || objectMerge.preserve
             combinedObjects[page.id] = objectMerge.clock
             let result = try mergedPage(here,strokes:rows,objects:objectMerge.content)
