@@ -174,13 +174,6 @@ struct NotebookHome: View {
         .alert("NoteGoose", isPresented: Binding(get: { library.message != nil }, set: { if !$0 { library.message = nil } })) {
             Button("好") { library.message = nil }
         } message: { Text(library.message ?? "") }
-        .alert("文稿文件尚未更新",isPresented:Binding(get:{ library.fileExitError != nil },set:{ _ in })) {
-            Button("重试写入") { library.resolveFileExit(.retry) }
-            Button("保留本机编辑并离开") { library.resolveFileExit(.keepLocal) }
-            Button("留在此处",role:.cancel) { library.resolveFileExit(.stay) }
-        } message: {
-            Text(String(localized: "批注已保存在本机。从系统「文件」分享时，收到的可能是较早版本。\n")+(library.fileExitError ?? ""))
-        }
         .sheet(item:Binding(get:{ library.passwordRequest },set:{ if $0 == nil { library.finishPassword(accepted:false) } })) { request in
             PDFPasswordPanel(request:request, session:library.passwordSession) { library.finishPassword(accepted:$0,id:request.id) }.interactiveDismissDisabled()
         }

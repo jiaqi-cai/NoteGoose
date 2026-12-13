@@ -87,6 +87,10 @@ If one iPad erases a whole stroke while the other moves or recolors it, the eras
 
 Automatic merging now works object by object. Images, audio clips and cues, shapes, text boxes, layer order and locks are compared by UUID and a hybrid logical timestamp. New objects from both iPads are kept. If both iPads change the same object, the later version wins and the other version remains in **Version History**. Page order and page structure changes still ask you to use one iPad at a time.
 
+## Saving and syncing
+
+Every stroke is committed to the local SQLite library first. The working file is published in the background. A slow file provider, a temporarily missing file or a structural difference never interrupts writing or opens a merge dialog; the note stays saved locally and the file sync is retried. Only a local storage failure or a corrupt library needs attention.
+
 ## Sharing and backups
 
 Tap **Export and Share** in a notebook and choose a format.

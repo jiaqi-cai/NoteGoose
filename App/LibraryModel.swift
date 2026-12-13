@@ -1286,17 +1286,7 @@ final class LibraryModel: ObservableObject {
         return await work.value
     }
 
-    enum FileExitChoice { case retry, keepLocal, stay }
-    @Published private(set) var fileExitError:String?
-    private var fileExitReply:CheckedContinuation<FileExitChoice,Never>?
     private var finishingInput = false
-
-    func resolveFileExit(_ choice:FileExitChoice) {
-        let reply = fileExitReply
-        fileExitReply = nil
-        fileExitError = nil
-        reply?.resume(returning:choice)
-    }
 
     private func finishCurrentInput() async -> Bool {
         guard !finishingInput else { return false }
@@ -1307,15 +1297,7 @@ final class LibraryModel: ObservableObject {
         await flush()
         guard queue.isEmpty,await savePositions() else { return false }
         if let id = active?.id, let store {
-            while let reason = await publishFile(id,in:store,announceFailure:false) {
-                guard fileExitReply == nil else { return false }
-                let choice = await withCheckedContinuation { reply in
-                    fileExitReply = reply
-                    fileExitError = reason
-                }
-                if choice == .stay { return false }
-                if choice == .keepLocal { break }
-            }
+            await publishFile(id,in:store)
         }
         audioCapture.finish()
         audioPlayback.stop()
@@ -1409,7 +1391,7 @@ final class LibraryModel: ObservableObject {
             if let current { retry.insert(current) }
             for id in retry {
                 guard self.store === store, identifier != .invalid else { break }
-                await publishFile(id,in:store,announceFailure:false)
+                await publishFile(id,in:store)
             }
         }
     }
@@ -1457,22 +1439,37 @@ final class LibraryModel: ObservableObject {
                 if inkSaveFailed { inkSaveFailed = false }
             } catch {
                 inkSaveFailed = true
-                message = String(localized: "保存失败，仍有 \(queue.count) 笔待重试。\n\(error.localizedDescription)")
+                schedulePublishRetry()
                 return
             }
         }
     }
-    @discardableResult private func publishFile(_ id: UUID, in store: NotebookStore, announceFailure:Bool = true) async -> String? {
+    private var publishRetry:Task<Void,Never>?
+
+    /// The SQLite commit is the save. File publication is a background sync:
+    /// a slow or unavailable provider only keeps the document in this queue.
+    private func publishFile(_ id: UUID, in store: NotebookStore) async {
         do {
             let changed = try await store.saveWorkingFileReceivingInk(id)
             notifyIncomingInk(changed,document:id,in:store)
             if self.store === store, pendingFiles.contains(id) { pendingFiles.remove(id) }
-            return nil
+            if pendingFiles.isEmpty { publishRetry?.cancel(); publishRetry = nil }
         } catch {
-            guard self.store === store else { return error.localizedDescription }
+            guard self.store === store else { return }
             pendingFiles.insert(id)
-            if announceFailure && !finishingInput { message = String(localized: "编辑已保存在本机，文稿文件尚未更新。\n")+error.localizedDescription }
-            return error.localizedDescription
+            schedulePublishRetry()
+        }
+    }
+
+    private func schedulePublishRetry() {
+        guard publishRetry == nil, !pendingFiles.isEmpty else { return }
+        publishRetry = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for:.seconds(15)) } catch { return }
+                guard let self, let store = self.store else { return }
+                for id in self.pendingFiles { await self.publishFile(id,in:store) }
+                if self.pendingFiles.isEmpty { self.publishRetry = nil; return }
+            }
         }
     }
     func retryWorkingFile(_ id: UUID) async {

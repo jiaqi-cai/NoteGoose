@@ -998,19 +998,14 @@ struct NotebookEditor: View {
     }
 
     @ViewBuilder private var saveStatus: some View {
-        if library.inkSaveFailed {
-            Button(String(localized: "待保存 \(library.unsaved) · 重试"),systemImage:"exclamationmark.arrow.triangle.2.circlepath") { Task { await library.flush() } }
-                .padding(8).floatingNavigationChrome(in:Capsule())
-        } else if library.pendingFiles.contains(note.id) {
-            Button("文稿文件待写入 · 重试",systemImage:"arrow.clockwise") { Task { await library.retryWorkingFile(note.id) } }
-                .notebookAction(prominent:true)
+        if library.pendingFiles.contains(note.id) {
+            Text("正在同步").font(.caption).padding(8).floatingNavigationChrome(in:Capsule())
         } else if showSaving && library.unsaved > 0 {
             Text(String(localized: "正在保存 \(library.unsaved) 笔")).font(.caption).padding(8).floatingNavigationChrome(in:Capsule())
         }
     }
     private var documentSaveStatus: String {
-        if library.inkSaveFailed { return String(localized: "保存失败，待重试 \(library.unsaved) 笔") }
-        if library.pendingFiles.contains(note.id) { return String(localized: "本机已保存，文稿文件待写入") }
+        if library.pendingFiles.contains(note.id) { return String(localized: "已保存到本机，正在同步") }
         if library.unsaved > 0 { return String(localized: "正在保存 \(library.unsaved) 笔") }
         return String(localized: "已保存 \(library.currentStrokeCount) 笔")
     }

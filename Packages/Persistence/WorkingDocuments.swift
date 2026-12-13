@@ -325,13 +325,7 @@ extension NotebookStore {
             let localRevision = try revision(id)
             guard link.accepts(old,localID:id,localRevision:localRevision) else {
                 if let changed = try acceptInk(id,binding:link,file:file,url:url,state:old,publishing:true) { return changed }
-                let limited = (try? snapshot(id)).map { value in
-                    !value.pages.allSatisfy { $0.images.isEmpty && $0.objectLinks.isEmpty && $0.layerOrder.isEmpty && $0.lockedRefs == nil }
-                        || !((try? audioClips(in:id)) ?? []).isEmpty
-                } ?? false
-                throw NoteError.invalid(limited
-                    ? "文件中的版本已改变，本机编辑仍保留。图片、录音、链接或其他对象在两端都改过时，请一次只在一台设备上编辑；可从「文件」重开以查看外部版本。"
-                    : "文件中的版本已改变，本机编辑仍保留。请从「文件」重开以查看外部版本。")
+                throw NoteError.invalid("工作文稿暂时不可写")
             }
             let state: NotebookFilePackage.State
             var clockArchive: ClockArchive?
