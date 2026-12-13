@@ -85,12 +85,13 @@ def pack(source, target, from_json=False):
             header = compile_json(source, stage)
         else:
             raw = ng.bounded(source / "manifest.plist", ng.MAX_HEADER)
-            header = ng.plist(raw)
+            header = ng.plist(raw, working_manifest=True)
         items, _ = ng.records(header)
         # Never impersonate the writer of a live working document.
-        if from_json or "fileWriter" in header or "readingPosition" in header:
+        if from_json or "fileWriter" in header or "readingPosition" in header or "inkClock" in header:
             header.pop("fileWriter", None)
             header.pop("readingPosition", None)
+            header.pop("inkClock", None)
             raw = encode(header, ng.MAX_HEADER)
 
         page_root = stage if from_json else source

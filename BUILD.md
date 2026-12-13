@@ -14,6 +14,16 @@ open NoteGoose.xcodeproj
 
 Select the **NoteGoose** scheme, choose an iPad simulator and press **Run**. A normal build works offline once you have the repository and the required Xcode components.
 
+For a clean Release build, run `xcrun simctl list devices available` and set the shell variable `ipad` to the identifier of an available iPad simulator. The bundled simulator framework requires arm64.
+
+```sh
+xcodebuild -project NoteGoose.xcodeproj -scheme NoteGoose \
+  -configuration Release -destination "platform=iOS Simulator,id=$ipad,arch=arm64" \
+  -derivedDataPath .build/Simulator -jobs 3 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO clean build
+```
+
+The [workflow](.github/workflows/data-integrity.yml) selects an available iPad on the iOS 27.2 runtime and checks the arm64 slice of the framework, app and thumbnail extension.
+
 ## Build for a device
 
 For an unsigned device build, run this command in the directory containing the project.
@@ -28,7 +38,7 @@ The app is in `.build/Device/Build/Products/Release-iphoneos/NoteGoose.app`. A p
 
 ## Test data integrity
 
-Run `swift test -c release --filter DataIntegrityTests` on an Apple silicon Mac. The [test guide](TESTING.md) lists the 12 cases and explains what they verify. GitHub Actions runs the [same command](.github/workflows/data-integrity.yml) on pushes and pull requests to `main`.
+Run `swift test -c release --filter DataIntegrityTests` on an Apple silicon Mac. The [test guide](TESTING.md) lists the cases and explains what they verify. GitHub Actions runs the [same command](.github/workflows/data-integrity.yml) on pushes and pull requests to `main`. Run `python3 -B Tools/check_zip_concurrency.py` separately for the C archive reader.
 
 ## Project layout
 

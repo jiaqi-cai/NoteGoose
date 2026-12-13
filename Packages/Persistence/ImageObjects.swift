@@ -4,7 +4,9 @@ import ImageEngine
 
 extension NotebookStore {
     public func importImage(_ file: URL,folder: UUID? = nil,delivery:Delivery? = nil) throws -> Notebook {
+        try Task.checkCancellation()
         let source = try ImageSource.fromProvider(file)
+        try Task.checkCancellation()
         let width = Double(source.resource.pixelWidth), height = Double(source.resource.pixelHeight)
         let scale = min(1,842/max(width,height))
         let frame = PageBox(width:width*scale,height:height*scale)
@@ -19,9 +21,11 @@ extension NotebookStore {
             let existing = FileManager.default.fileExists(atPath:target.path)
             do {
                 try retainImage(source)
+                try Task.checkCancellation()
                 try insertImage(object,on:page.id)
                 try setLayerSlots([LayerRef(.image,object.id)],on:page.id)
                 try recordDelivery(delivery,for:note)
+                try Task.checkCancellation()
             } catch {
                 if !existing && FileManager.default.fileExists(atPath:target.path) { try FileManager.default.removeItem(at:target) }
                 throw error
@@ -45,13 +49,8 @@ extension NotebookStore {
             try decoder.decode(PageImage.self,from:Database.data($0))
         }.first
     }
-    func validateImage(_ image: PageImage,on mapping: PageMapping,retainedBounds: PageBox? = nil) throws {
-        let f = image.frame, r = image.resource
-        guard r.pixelWidth>0, r.pixelHeight>0, r.hash.utf8.count==64,
-              r.hash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
-              f.width>0, f.height>0, image.rotation?.isFinite != false, f.rotatedBounds(image.rotation).fits(retainedBounds ?? PageBox(width:mapping.width,height:mapping.height)),
-              abs(f.height-f.width*Double(r.pixelHeight)/Double(r.pixelWidth))<=1e-8*max(1,f.height)
-        else { throw NoteError.invalid("图片尺寸、比例或页内位置无效") }
+    func validateImage(_ image:PageImage,on mapping:PageMapping) throws {
+        try DocumentValidation.validateImage(image,in:PageBox(width:mapping.width,height:mapping.height))
     }
     func retainImage(_ source: ImageSource) throws {
         let r = source.resource, url = imageURL(r.hash)

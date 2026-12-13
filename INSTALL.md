@@ -1,8 +1,8 @@
-# Install NoteGoose 0.1 (build 2) on iPad
+# Install NoteGoose on iPad
 
 [← Back to NoteGoose](README.md)
 
-This guide covers installation with a **Mac or Windows PC**. The IPA includes a Quick Look thumbnail extension. Both the app and its extension need signing. We have not verified installation or renewal of this build on a physical iPad.
+This guide covers installation with a **Mac or Windows PC**. The IPA includes a Quick Look thumbnail extension. Both the app and its extension need signing. The steps below use a third-party signing tool. The source on the main branch may include changes that are still awaiting a release.
 
 [Install using macOS](#install-using-macos) · [Install using Windows](#install-using-windows) · [Renew or update](#renew-or-update)
 
@@ -16,8 +16,8 @@ Review Sideloadly’s [FAQ](https://sideloadly.io/faq) and [privacy policy](http
 
 ## Install using macOS
 
-1. From the [NoteGoose release](https://github.com/jiaqi-cai/NoteGoose/releases/tag/v0.1), download `NoteGoose-0.1-build2.ipa` and `SHA256SUMS.txt` to the same folder. Leave the IPA intact.
-2. To verify the download, open Terminal in that folder and run `grep "  NoteGoose-0.1-build2.ipa$" SHA256SUMS.txt | shasum -a 256 -c`. If the result doesn’t say `OK`, stop and download both files again.
+1. From the [NoteGoose release](https://github.com/jiaqi-cai/NoteGoose/releases/latest), download the unsigned `.ipa` and `SHA256SUMS.txt` from the same release into a new folder. Leave the IPA intact.
+2. To verify the download, open Terminal in that folder and run `grep '  NoteGoose-.*[.]ipa$' SHA256SUMS.txt | shasum -a 256 -c`. If the result doesn’t say `OK`, stop and download both files again.
 3. On the [Sideloadly website](https://sideloadly.io/), choose **macOS**. Install and open Sideloadly.
 4. Connect your iPad to your Mac with the USB cable and unlock the iPad. If prompted, tap **Trust** only if you recognize the Mac.
 5. In Sideloadly, select your iPad and drag the `.ipa` file into the window. Enter your Apple Account email in the **Apple ID** field, click **Start**, and follow the sign-in prompts.
@@ -25,8 +25,8 @@ Review Sideloadly’s [FAQ](https://sideloadly.io/faq) and [privacy policy](http
 
 ## Install using Windows
 
-1. From the [NoteGoose release](https://github.com/jiaqi-cai/NoteGoose/releases/tag/v0.1), download `NoteGoose-0.1-build2.ipa` and `SHA256SUMS.txt` to the same folder. Leave the IPA intact.
-2. To verify the download, open PowerShell in that folder and run `(Get-FileHash .\NoteGoose-0.1-build2.ipa -Algorithm SHA256).Hash`. Compare the result with the IPA entry in `SHA256SUMS.txt`, ignoring capitalization. If they differ, stop and download both files again.
+1. From the [NoteGoose release](https://github.com/jiaqi-cai/NoteGoose/releases/latest), download the unsigned `.ipa` and `SHA256SUMS.txt` from the same release into a new folder. Leave the IPA intact.
+2. To verify the download, open PowerShell in that folder and run `Get-FileHash .\NoteGoose-*.ipa -Algorithm SHA256 | Format-List`. Compare the result with the IPA entry in `SHA256SUMS.txt`, ignoring capitalization. If they differ, stop and download both files again.
 3. On the [Sideloadly website](https://sideloadly.io/), choose **Windows**. Follow the Windows prerequisites listed there, then install and open Sideloadly.
 4. Connect your iPad to your PC with the USB cable and unlock the iPad. If prompted, tap **Trust** only if you recognize the PC.
 5. In Sideloadly, select your iPad and drag the `.ipa` file into the window. Enter your Apple Account email in the **Apple ID** field, click **Start**, and follow the sign-in prompts.
@@ -43,7 +43,7 @@ Open NoteGoose again and [try your first notebook](README.md#your-first-notebook
 
 ## Renew or update
 
-While the app is working, [back up your library](README.md#sharing-and-backups) and save the backup outside the NoteGoose folder.
+Before an update, wait for the latest edits to appear on this iPad, then [back up your library](README.md#sharing-and-backups) and save the backup outside the NoteGoose folder. Keep a separate copy of any important files stored elsewhere. If you use two iPads, update both before editing the same iCloud Drive notebook.
 
 - **To renew**, use the same IPA. You can also configure automatic refresh in Sideloadly and check that your computer can reach the iPad.
 - **To update**, verify the IPA against its matching checksum file.

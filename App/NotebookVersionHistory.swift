@@ -55,7 +55,7 @@ struct NotebookVersionHistory:View {
                 } header: {
                     Text(title)
                 } footer: {
-                    Text("恢复的版本会作为独立笔记出现在原文件夹。")
+                    Text("恢复的副本会保存在本机资料库，原文件保持不变。")
                 }
                 if versions.isEmpty && !loading {
                     ContentUnavailableView("还没有保存的版本",systemImage:"clock.arrow.circlepath",description:Text("在一轮修改前保存当前版本，之后可以找回当时的页面和笔迹。"))

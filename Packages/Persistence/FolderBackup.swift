@@ -112,17 +112,25 @@ public struct FolderBackup: Sendable {
             guard (job.filename as NSString).lastPathComponent == job.filename,NotebookFileKind.resolve((job.filename as NSString).pathExtension) == .backup else {
                 throw NoteError.invalid("备份任务的文件名损坏")
             }
-            let digest:String
-            if let expected = job.digest { digest = expected }
-            else {
+            let target = folder.appendingPathComponent(job.filename)
+            let recovered:Bool
+            if let expected = job.digest {
+                // The last move may already have succeeded. Check the destination
+                // before relying on (or discarding) a private staging file.
+                recovered = try Self.publish(archive,to:target,hash:expected,retrying:true)
+                if !recovered {
+                    job.digest = nil; state.pending = job
+                    try save(state)
+                }
+            } else { recovered = false }
+            if !recovered {
                 if FileManager.default.fileExists(atPath:archive.path) { try FileManager.default.removeItem(at:archive) }
                 try await store.exportLibraryBackup(to:archive)
-                digest = try NotebookStore.hash(archive)
+                let digest = try NotebookStore.hash(archive)
                 job.digest = digest; state.pending = job
                 try save(state)
+                _ = try Self.publish(archive,to:target,hash:digest,retrying:false)
             }
-            let target = folder.appendingPathComponent(job.filename)
-            try Self.publish(archive,to:target,hash:digest)
             state.completed = now; state.pending = nil; state.failure = nil; state.lastFile = job.filename
             try save(state)
             try? cleanStaging()
@@ -134,14 +142,20 @@ public struct FolderBackup: Sendable {
         }
     }
 
-    private static func publish(_ archive:URL,to target:URL,hash:String) throws {
+    /// False only for a pending job whose unpublished archive must be prepared again.
+    private static func publish(_ archive:URL,to target:URL,hash:String,retrying:Bool) throws -> Bool {
         let files = FileManager.default
-        var coordinatorError:NSError?, result:Result<Void,Error>?
+        var coordinatorError:NSError?, result:Result<Bool,Error>?
         NSFileCoordinator().coordinate(writingItemAt:target,options:[],error:&coordinatorError) { destination in
             result = Result {
                 if files.fileExists(atPath:destination.path) {
                     guard try NotebookStore.hash(destination) == hash else { throw NoteError.invalid("目标文件夹已有同名的其他备份") }
-                    return
+                    return true
+                }
+                if retrying {
+                    // An unreadable archive may be temporarily protected. Leave
+                    // the verified job intact on I/O errors instead of deleting it.
+                    guard files.fileExists(atPath:archive.path),try NotebookStore.hash(archive) == hash else { return false }
                 }
                 let temp = try files.url(for:.itemReplacementDirectory,in:.userDomainMask,appropriateFor:destination,create:true)
                 defer { try? files.removeItem(at:temp) }
@@ -149,10 +163,11 @@ public struct FolderBackup: Sendable {
                 try files.copyItem(at:archive,to:copy)
                 guard try NotebookStore.hash(copy) == hash else { throw NoteError.invalid("写入备份文件夹后校验失败") }
                 try files.moveItem(at:copy,to:destination)
+                return true
             }
         }
         if let coordinatorError { throw coordinatorError }
         guard let result else { throw NoteError.invalid("系统文件提供者未完成备份") }
-        try result.get()
+        return try result.get()
     }
 }

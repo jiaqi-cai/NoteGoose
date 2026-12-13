@@ -4,7 +4,7 @@
 
 Handwritten notes and document markup for iPad.
 
-[Download NoteGoose](https://github.com/jiaqi-cai/NoteGoose/releases/tag/v0.1) · [Installation guide](INSTALL.md) · [Your first notebook](#your-first-notebook) · [Sharing and backups](#sharing-and-backups) · [File format](FORMAT.md) · [Build from source](BUILD.md) · [Run tests](TESTING.md)
+[Download NoteGoose](https://github.com/jiaqi-cai/NoteGoose/releases/latest) · [Installation guide](INSTALL.md) · [Your first notebook](#your-first-notebook) · [iCloud Drive](#one-notebook-on-two-ipads) · [Sharing and backups](#sharing-and-backups) · [File format](FORMAT.md) · [Build from source](BUILD.md) · [Run tests](TESTING.md)
 
 <p align="center">
   <a href="screenshots/pdf-annotation.png"><img src="screenshots/pdf-annotation.png" width="49%" alt="A PDF lesson on ocean waves with highlighted text, a circled wavelength, and notes in the margin"></a>
@@ -13,7 +13,7 @@ Handwritten notes and document markup for iPad.
 
 *Mark up a lecture slide, then sketch the same idea on the next page.*
 
-**iPadOS 18 or later** · The [IPA](https://github.com/jiaqi-cai/NoteGoose/releases/tag/v0.1) is unsigned. Follow the [installation guide](INSTALL.md) to sign the app and its thumbnail extension with a Mac or Windows PC.
+**iPadOS 18 or later** · The [IPA](https://github.com/jiaqi-cai/NoteGoose/releases/latest) is unsigned. Follow the [installation guide](INSTALL.md) to sign the app and its thumbnail extension with a Mac or Windows PC.
 
 ## About
 
@@ -29,7 +29,7 @@ A notebook should still be useful if you can no longer run the program that crea
 
 The [file format specification](FORMAT.md) describes how to read and write a notebook. With Python 3.9 or later and its standard library, you can build a new notebook from [two JSON files](Examples/Hello/), extract the original media, or [turn the saved ink into SVG](docs/format/INK.md). [Library backups](docs/format/BACKUP.md) also preserve the database snapshots needed to examine saved history.
 
-Run these commands from the repository root. For the tools and examples alone, download [the file format package](https://github.com/jiaqi-cai/NoteGoose/releases/download/v0.1/NoteGoose-0.1-build2-Format.zip) and run them in the extracted `NoteGoose-Format` folder.
+Run these commands from the repository root. You can also download the format ZIP from the [release page](https://github.com/jiaqi-cai/NoteGoose/releases/latest) and run them inside the extracted `NoteGoose-Format` folder.
 
 ```sh
 python3 -B Tools/notegoose_pack.py --from-json Examples/Hello Hello.ngexport
@@ -45,11 +45,15 @@ NoteGoose takes its name from a story about Wang Xizhi, a fourth-century Chinese
 
 ## Install on iPad
 
-Download the [unsigned IPA and checksum file](https://github.com/jiaqi-cai/NoteGoose/releases/tag/v0.1). Follow the [installation guide](INSTALL.md) to verify the file and sign the app. You can also [build the app with Xcode](BUILD.md).
+Download the [unsigned IPA and checksum file](https://github.com/jiaqi-cai/NoteGoose/releases/latest). Follow the [installation guide](INSTALL.md) to verify the file and sign the app. You can also [build the app with Xcode](BUILD.md).
+
+The instructions below describe the current source. Check the release notes for features included in the IPA you download.
 
 ## Your first notebook
 
-1. **Start with a page.** In the document browser, tap **New Note**. To start with a PDF, tap the down arrow in a square, choose **Import Files…**, and select the PDF.
+Use the Files sidebar to pick a location. Tap an existing writable `.notegoose` notebook to edit it in place. To make an independent copy, open the import menu and choose **Import Files…** or **Import Folder…**. To pick a destination first, use **Import Files to Folder…** or **Import Folder to…**.
+
+1. **Start with a page.** In the document browser, choose a folder and tap **New Note**. To start with a PDF, tap the down arrow in a square, choose **Import Files…**, and select the PDF.
 2. **Write in the margins.** If you’re in reading mode, tap the pencil icon to annotate. Choose a pen or the highlighter. Tap the book icon to go back to reading.
 3. **Make more room.** Tap **Add Page** beside the page number to insert a sheet of your default paper immediately after the current page.
 4. **Try a different paper.** For a diagram, tap the grid icon to open **Manage Pages**. Tap **…** under a page, choose **Insert Page**, select **Grid**, and tap **Insert**. Your usual paper stays the same.
@@ -71,6 +75,16 @@ Tap the magnifying glass to search PDF text and recognized handwriting. Handwrit
 
 <sub>The sample handwriting was generated with NoteGoose’s pen engine. Select any screenshot to enlarge it.</sub>
 
+## One notebook on two iPads
+
+1. In Files, put one `.notegoose` notebook in iCloud Drive. If it is already there, leave it in place.
+2. On each iPad, open NoteGoose and tap **the same file** in iCloud Drive. **Import a Copy** creates a separate notebook.
+3. Keep the page open. When iCloud delivers a saved change, NoteGoose updates the page after you finish any stroke or gesture in progress. The iPads can be on different networks.
+
+The current source merges new handwriting from both iPads. A stroke appears on the other iPad after you lift the Pencil, the change is saved and iCloud delivers it. Delivery can take time, especially after working offline. The app needs no local network permission.
+
+If one iPad erases a whole stroke while the other moves or recolors it, the erasure wins. Competing edits to the same stroke produce one complete result. On the iPad that merged the changes, look in **Version History** for a snapshot called **Ink before sync**. For changes to page order, layers, linked objects, pictures or recordings, work on one iPad at a time and let iCloud finish syncing before switching.
+
 ## Sharing and backups
 
 Tap **Export and Share** in a notebook and choose a format.
@@ -79,11 +93,13 @@ Tap **Export and Share** in a notebook and choose a format.
 | --- | --- |
 | Send someone a marked-up document | **PDF** for the whole notebook or selected pages |
 | Share a sketch as an image | **PNG** for one image per selected page |
-| Keep editing on another iPad with NoteGoose | **Editable Notebook** (`.ngexport`) |
+| Send an editable copy to another iPad | **Editable Notebook** (`.ngexport`) |
 
 Keep the original PDF if it contains interactive forms, digital signatures, or links you rely on. These may not survive a PDF export.
 
-**To back up your library**, open the document browser and go to **Settings → Backup and Data Management → Back Up Current Library**. Save the `.ngbackup` file outside the NoteGoose app folder. Restoring a backup creates a separate library.
+**Back up your library.** In the document browser, choose **Settings → Backup and Data Management → Back Up Current Library**. Save the `.ngbackup` file outside the NoteGoose app folder. Restoring it creates a separate library and leaves your working files in place.
+
+A backup captures the content and history saved in the current library on this iPad, including external notebooks opened in that library. It does not scan every folder in Files. Before backing up, open any notebooks you edited elsewhere and wait until the changes are visible here. Keep independent copies of important originals.
 
 ## License
 

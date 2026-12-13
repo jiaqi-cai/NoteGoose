@@ -3,7 +3,6 @@ import Foundation
 import NativeDocumentIO
 import AudioEngine
 import ImageEngine
-import TextEngine
 
 public struct ImportedNotebook:Sendable {
     public let notebook:Notebook
@@ -38,9 +37,7 @@ extension NotebookStore {
             }
             let note = manifest.document
             let pages = note.pages
-            guard !note.title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
-                  Set(pages.map(\.id)).count == pages.count,
-                  manifest.entries.filter({ $0.kind == .page }).map(\.key) == pages.map(\.id.uuidString) else {
+            guard manifest.entries.filter({ $0.kind == .page }).map(\.key) == pages.map(\.id.uuidString) else {
                 throw NativePackage.invalid
             }
             var versionLabel = incomingLabel
@@ -71,28 +68,15 @@ extension NotebookStore {
             var required = Set(pages.compactMap(note.hash(for:)))
             if let primary = note.sourceHash { required.insert(primary) }
             guard required == Set(sources.keys) else { throw NativePackage.invalid }
-            var bookmarkIDs = Set<UUID>()
             for page in pages {
                 try Task.checkCancellation()
-                for bookmark in page.bookmarks ?? [] {
-                    guard manifest.version >= 8,bookmarkIDs.insert(bookmark.id).inserted else { throw NativePackage.invalid }
-                    try bookmark.validate(on:page)
-                }
-                let mapping = try PageMapping(crop:page.mapping.crop,rotation:page.mapping.rotation)
-                guard mapping == page.mapping else { throw NativePackage.invalid }
-                if let original = page.originalMapping {
-                    guard manifest.version >= 4, original.crop.isFiniteRectangle,
-                          (original.crop == mapping.crop || page.retainedCrop != nil),
-                          [0,90,180,270].contains(original.rotation), original != mapping else { throw NativePackage.invalid }
-                }
-                if let extent = page.retainedCrop {
-                    guard manifest.version >= 9,extent.isFiniteRectangle,extent.contains(mapping.crop),
-                          extent.contains(page.physicalMapping.crop) else { throw NativePackage.invalid }
-                }
+                guard manifest.version >= 8 || page.bookmarks?.isEmpty != false,
+                      manifest.version >= 4 || page.originalMapping == nil,
+                      manifest.version >= 9 || page.retainedCrop == nil else { throw NativePackage.invalid }
                 if let index = page.sourceIndex {
                     guard let hash = note.hash(for:page), let source = sources[hash], source.indices.contains(index),
                           source[index].mapping == page.physicalMapping else { throw NativePackage.invalid }
-                } else if page.assetHash != nil { throw NativePackage.invalid }
+                }
             }
             return try await self.installNative(manifest,from:directory,images:images,folder:folder,copyIfPresent:copyIfPresent,copyTitle:copyTitle,incomingLabel:versionLabel,delivery:delivery)
         }
@@ -131,9 +115,7 @@ extension NotebookStore {
                 }
                 var identities = NativeIdentities(copy:exists,copyTitle:copyTitle)
                 guard source.contents == nil || manifest.version >= 10 else { throw NativePackage.invalid }
-                try source.contents?.validate()
-                let pageIDs = Set(source.pages.map(\.id))
-                guard source.contents?.headings.allSatisfy({ $0.pageID.map(pageIDs.contains) ?? true }) ?? true else { throw NativePackage.invalid }
+                var validation = try DocumentValidation(source,images:images)
                 let note = identities.document(source)
                 try insert(note,folder:folder)
                 if let tags = manifest.tags {
@@ -164,7 +146,7 @@ extension NotebookStore {
                             .text(entry.key),.int(Int64(resource.pixelWidth)),.int(Int64(resource.pixelHeight))])
                     }
                 }
-                var ids = Set(note.pages.map(\.id)), usedImages = Set<String>(), pageIndex = 0
+                var usedImages = Set<String>(), pageIndex = 0
                 for (index,entry) in manifest.entries.enumerated() where entry.kind == .page {
                     try Task.checkCancellation()
                     let file = directory.appendingPathComponent(String(index))
@@ -177,40 +159,23 @@ extension NotebookStore {
                     guard manifest.supportsColors(of:stored) else { throw NativePackage.invalid }
                     let links = stored.objectLinks
                     guard manifest.version >= 5 || links.isEmpty else { throw NativePackage.invalid }
-                    for link in links { try link.validate() }
+                    try validation.validate(stored)
                     if compare && !different { different = try committedPage(stored.page) != stored }
                     let record = identities.content(stored,for:page)
                     pageIndex += 1
-                    let newIDs = record.strokes.map(\.id)+record.shapes.map(\.id)+record.textBoxes.map(\.id)+record.images.map(\.id)
-                    guard record.page == page, newIDs.allSatisfy({ ids.insert($0).inserted }),
-                          Set(record.layerOrder).count == record.layerOrder.count else { throw NativePackage.invalid }
+                    guard record.page == page else { throw NativePackage.invalid }
                     for ink in record.strokes {
-                        try Self.validateNativeInk(ink)
                         try db.run("INSERT INTO strokes(id,page,payload) VALUES(?,?,?)",[
                             .text(ink.id.uuidString),.text(page.id.uuidString),.blob(try encoder.encode(ink))])
                     }
-                    let bounds = page.mapping.canonical(page.retainedCrop ?? page.mapping.crop)
-                    for shape in record.shapes {
-                        try shape.validate(in:bounds)
-                        try insertShape(shape,on:page.id)
-                    }
-                    for box in record.textBoxes {
-                        let f = box.frame
-                        let layout = try TextBoxLayout(box)
-                        guard box.supportedLayout, f.isFiniteRectangle, (layout.substitutedFont || abs(f.height-layout.height) <= 1e-8*max(1,layout.height)), box.rotation?.isFinite != false,
-                              f.rotatedBounds(box.rotation).fits(bounds) else { throw NativePackage.invalid }
-                        try insertText(box,on:page.id)
-                    }
+                    for shape in record.shapes { try insertShape(shape,on:page.id) }
+                    for box in record.textBoxes { try insertText(box,on:page.id) }
                     for image in record.images {
-                        guard images[image.resource.hash] == image.resource else { throw NativePackage.invalid }
-                        try validateImage(image,on:page.mapping,retainedBounds:bounds)
                         try insertImage(image,on:page.id)
                         usedImages.insert(image.resource.hash)
                     }
                     if !record.layerOrder.isEmpty { try setLayerSlots(record.layerOrder,on:page.id) }
                     if let locks = record.lockedRefs {
-                        let objects = PageContent(strokes:record.strokes,textBoxes:record.textBoxes,images:record.images,shapes:record.shapes).objects
-                        guard locks.isSubset(of:Set(objects.map(\.ref))) else { throw NativePackage.invalid }
                         try setObjectLocks(locks,on:page.id)
                     }
                 }
@@ -246,20 +211,6 @@ extension NotebookStore {
                 for url in createdFiles { try FileManager.default.removeItem(at:url) }
                 throw error
             }
-        }
-    }
-
-    private static func validateNativeInk(_ ink: Stroke) throws {
-        let scale = ink.uniformScale ?? 1
-        func finite(_ p: Point) -> Bool { p.x.isFinite && p.y.isFinite }
-        guard ink.brush.isValid, ink.rotation?.isFinite != false, scale.isFinite, scale > 0, ink.center.allSatisfy(finite),
-              ink.placedContours.allSatisfy({ $0.count >= 3 && $0.allSatisfy(finite) }) else { throw NativePackage.invalid }
-        var time = 0.0
-        for sample in ink.raw {
-            guard finite(sample.point), sample.seconds.isFinite, sample.seconds >= time,
-                  sample.pressure.map({ (0...1).contains($0) }) ?? true,
-                  sample.azimuth?.isFinite != false, sample.altitude?.isFinite != false else { throw NativePackage.invalid }
-            time = sample.seconds
         }
     }
 }

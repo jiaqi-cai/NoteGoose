@@ -5,7 +5,8 @@ import ZipArchive
 public enum ZipExtract {
     /// The project's ng_unzip validates paths and extracts stored or deflated
     /// records using zlib. The caller owns and removes the private destination.
-    public static func extract(_ archive: URL, to destination: URL) throws {
+    public static func extract(_ archive: URL, to destination: URL, progress: Progress? = nil) throws {
+        try Task.checkCancellation()
         let fm = FileManager.default
         try fm.createDirectory(at: destination, withIntermediateDirectories: true)
         let parent = destination.deletingLastPathComponent()
@@ -26,10 +27,16 @@ public enum ZipExtract {
                 var error: UnsafeMutablePointer<CChar>?
                 let result = readable.path.withCString { zip in
                     destination.path.withCString { dir in
-                        ng_unzip(zip, dir, UInt64(limit), &error)
+                        // A coordinated read can run outside the caller's Swift task.
+                        let state = progress.map { Unmanaged.passUnretained($0).toOpaque() }
+                        return ng_unzip_cancellable(zip, dir, UInt64(limit), { opaque in
+                            let stopped = opaque.map { Unmanaged<Progress>.fromOpaque($0).takeUnretainedValue().isCancelled }
+                            return Task.isCancelled || stopped == true ? 1 : 0
+                        }, state, &error)
                     }
                 }
                 defer { free(error) }
+                if Task.isCancelled || progress?.isCancelled == true { throw CancellationError() }
                 guard result == 0 else {
                     throw NoteError.invalid(error.map { String(cString: $0) } ?? "ZIP 解压失败")
                 }

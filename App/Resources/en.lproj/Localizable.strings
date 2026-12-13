@@ -188,7 +188,7 @@
 "增大笔宽" = "Increase Pen Width";
 "墨绿" = "Forest Green";
 "墨黑" = "Black";
-"备份包含可恢复的笔记历史、原件和附件；恢复库与原资料库分离，只用于灾难恢复。" = "Backups include notebook history, originals, and attachments. Restoring creates a separate library for recovery.";
+"备份包含当前资料库中打开过的笔记，包括外部笔记在本机保存的版本。恢复时会创建独立资料库。" = "Backups include the last version saved on this iPad for each notebook opened in this library, including external files. Restoring creates a separate library.";
 "备份已恢复为独立资料库" = "Backup restored as a separate library.";
 "备份当前资料库" = "Back Up Current Library";
 "复制对象" = "Copy Objects";
@@ -222,6 +222,7 @@
 "对象改色" = "Change Object Color";
 "对象链接" = "Object Link";
 "导入" = "Import";
+"导入副本" = "Import a Copy";
 "导入文件…" = "Import Files…";
 "导入文件到文件夹…" = "Import Files to Folder…";
 "导入文件夹…" = "Import Folder…";
@@ -300,7 +301,7 @@
 "恢复原跳转位置" = "Restore Original Destination";
 "恢复库" = "Restored Library";
 "恢复此页需先修复 PDF 原件" = "Repair the original PDF before restoring this page.";
-"恢复的版本会作为独立笔记出现在原文件夹。" = "The restored version will appear as a separate notebook in the original folder.";
+"恢复的副本会保存在本机资料库，原文件保持不变。" = "The restored copy is saved in the local library. The original file stays unchanged.";
 "恢复目录" = "Restore Outline";
 "恢复自动目录？" = "Restore the automatic outline?";
 "我的 PDF 模板" = "My PDF Templates";
@@ -391,6 +392,7 @@
 "文稿文件待写入 · 重试" = "File not updated · Retry";
 "文稿迁移未完成，原资料库已保留。\n" = "Migration didn’t finish. The original library is intact.\n";
 "新增页" = "Page Added";
+"在本机新建笔记" = "New Note on This iPad";
 "新建笔记" = "New Note";
 "新文字" = "New Text";
 "新标签页" = "New Tab";
@@ -634,7 +636,7 @@
 "请输入有效的页面尺寸" = "Enter a valid page size.";
 "请输入有效网址" = "Enter a valid web address.";
 "请返回资料库后恢复备份" = "Return to the library to restore a backup.";
-"请选择 NoteGoose 资料库内的目标文件夹" = "Choose a folder in the NoteGoose library.";
+"请选择当前资料库或外部位置的文件或文件夹" = "Choose a file or folder in the current library or an external location.";
 "请选择导出页面" = "Choose pages to export.";
 "读取原件" = "Read Original";
 "读取原文" = "Read Text";
@@ -775,3 +777,5 @@
 "青色" = "Teal";
 "棕色" = "Brown";
 "当前笔已改变，请重新选色" = "The pen changed. Choose a color again.";
+
+"同步前的笔迹" = "Ink before sync";

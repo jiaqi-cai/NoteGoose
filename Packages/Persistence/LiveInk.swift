@@ -1,0 +1,460 @@
+// SPDX-License-Identifier: MPL-2.0
+import Foundation
+import CryptoKit
+import CSQLite
+import DocumentCore
+import NativeDocumentIO
+import NativeDocumentReader
+
+// One register per original stroke. A partial erasure replaces the complete
+// family of fragments in that register. A whole erasure leaves a tombstone.
+// The file revision is never used to choose between competing stroke values.
+private struct InkStamp: Codable, Equatable, Sendable {
+    var position: Int
+    var generation: Int
+    var hash: Data
+    var parent: Data?
+    // Only a deliberate restore of an observed tombstone can supersede it.
+    // Moving or recolouring a stale copy cannot advance this counter.
+    var visibility: Int = 0
+
+    func prefers(_ other:Self) -> Bool {
+        if visibility != other.visibility { return visibility < other.visibility }
+        if generation != other.generation { return generation < other.generation }
+        if hash.isEmpty != other.hash.isEmpty { return other.hash.isEmpty }
+        if hash != other.hash { return hash.lexicographicallyPrecedes(other.hash) }
+        if position != other.position { return other.position < position }
+        return (parent ?? Data()).lexicographicallyPrecedes(other.parent ?? Data())
+    }
+
+    func valid() -> Bool {
+        (0...100_000_000).contains(visibility) && visibility <= generation && (visibility % 2 == 1) == hash.isEmpty &&
+        (0...100_000_000).contains(position) && (0...100_000_000).contains(generation) &&
+        (hash.count == 32 || (hash.isEmpty && generation > 0)) &&
+        (generation == 0 ? parent == nil : parent?.count == 32 || parent?.isEmpty == true)
+    }
+}
+
+private typealias PageClock = [UUID:InkStamp]
+private typealias InkClock = [UUID:PageClock]
+
+struct CloudVersion {
+    let state:NotebookFilePackage.State
+    let rows:[UUID:CommittedPage]
+}
+
+private func rootID(_ stroke:Stroke) -> UUID { stroke.fragmentOf ?? stroke.id }
+
+private struct InkValues {
+    var clock:PageClock
+    var groups:[UUID:[Stroke]]
+    var rows:[Stroke] {
+        groups.keys.sorted {
+            let l = clock[$0]?.position ?? 0, r = clock[$1]?.position ?? 0
+            return l != r ? l < r : $0.uuidString < $1.uuidString
+        }.flatMap { groups[$0] ?? [] }
+    }
+
+    // Damage or an unsupported edit must fail closed. In particular, an absent
+    // record is never a deletion. Only a tombstone can remove a known mark.
+    mutating func join(_ next:Self, preserve:inout Bool) throws {
+        for (id,other) in next.clock {
+            if let here = clock[id] {
+                if here == other { continue }
+                if here.hash != other.hash {
+                    guard here.generation != 0 || other.generation != 0 else { throw NativePackage.invalid }
+                    if here.generation == other.generation ||
+                        (here.prefers(other) && other.parent != here.hash) ||
+                        (other.prefers(here) && here.parent != other.hash && other.generation > 0) {
+                        preserve = true
+                    }
+                }
+                if !here.prefers(other) { continue }
+            }
+            clock[id] = other
+            groups[id] = next.groups[id]
+        }
+    }
+}
+
+extension NotebookStore {
+    static func cloudPath(_ url:URL) -> String? {
+        let path = url.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+        guard let start = path.firstIndex(where:{ $0 == "com~apple~CloudDocs" || $0 == "com.apple.CloudDocs" }),
+              start+1 < path.count, url.pathExtension.lowercased() == "notegoose" else { return nil }
+        #if os(iOS)
+        let prefix = Array(path.prefix(start))
+        guard prefix == ["/","private","var","mobile","Library","Mobile Documents"] ||
+              prefix == ["/","var","mobile","Library","Mobile Documents"] else { return nil }
+        #endif
+        return path.dropFirst(start+1).joined(separator:"/").precomposedStringWithCanonicalMapping
+    }
+
+    private func fingerprint(_ family:[Stroke]) throws -> Data {
+        guard let first = family.first else { return Data() }
+        let key = rootID(first)
+        if let cached = liveFingerprints[key], cached.0 == family { return cached.1 }
+        let json = JSONEncoder()
+        json.outputFormatting = [.sortedKeys,.withoutEscapingSlashes]
+        let bytes = try json.encode(family)
+        let hash = Data(SHA256.hash(data:bytes))
+        if liveFingerprintBytes + bytes.count > 8*1024*1024 {
+            liveFingerprints.removeAll(); liveFingerprintBytes = 0
+        }
+        if bytes.count < 8*1024*1024 {
+            liveFingerprints[key] = (family,hash)
+            liveFingerprintBytes += bytes.count
+        }
+        return hash
+    }
+
+    private func values(_ strokes:[Stroke], prior:PageClock?, local:Bool) throws -> InkValues {
+        var records = prior ?? [:]
+        let groups = Dictionary(grouping:strokes,by:rootID)
+        var next = (records.values.map(\.position).max() ?? -1) + 1
+        var seen = Set<UUID>()
+        for stroke in strokes {
+            let id = rootID(stroke)
+            guard seen.insert(id).inserted else { continue }
+            let hash = try fingerprint(groups[id] ?? [])
+            if let old = records[id] {
+                if old.hash == hash { continue }
+                guard local else { throw NativePackage.invalid }
+                records[id] = InkStamp(position:old.position,generation:old.generation+1,hash:hash,parent:old.hash,visibility:old.visibility+(old.hash.isEmpty ? 1 : 0))
+            } else {
+                guard local || prior == nil else { throw NativePackage.invalid }
+                records[id] = InkStamp(position:next,generation:0,hash:hash)
+                next += 1
+            }
+        }
+        for (id,old) in records where groups[id] == nil && !old.hash.isEmpty {
+            guard local else { throw NativePackage.invalid }
+            records[id] = InkStamp(position:old.position,generation:old.generation+1,hash:Data(),parent:old.hash,visibility:old.visibility+1)
+        }
+        guard records.values.allSatisfy({ $0.valid() }) else { throw NativePackage.invalid }
+        let result = InkValues(clock:records,groups:groups)
+        guard result.rows == strokes else { throw NativePackage.invalid }
+        return result
+    }
+
+    private func decodeClock(_ bytes:Data?,note:Notebook) throws -> InkClock {
+        guard let bytes else { return [:] }
+        guard bytes.count <= 8*1024*1024 else { throw NativePackage.invalid }
+        let clock = try decoder.decode(InkClock.self,from:bytes)
+        guard Set(clock.keys).isSubset(of:Set(note.pages.map(\.id))),
+              clock.values.allSatisfy({ $0.values.allSatisfy { $0.valid() } }) else { throw NativePackage.invalid }
+        return clock
+    }
+
+    // A system conflict may never become the current item. Inspect it under a
+    // separate read coordination, then revalidate the current item under write
+    // coordination. Never edit the conflict URL or synthesize another writer.
+    func mergeCloudVersion(_ url:URL, into id:UUID) throws -> Set<UUID> {
+        guard let binding = try link(id),let target = try externalWorkingFile(for:id),
+              Self.cloudPath(target) != nil else { throw NativePackage.invalid }
+        let version = try Self.readSelectedFile(url) { source -> CloudVersion in
+            let state = try NotebookFilePackage.read(source)
+            guard state.manifest.document.id == id, state.manifest.fileWriter != nil,
+                  state.manifest.audio == nil, state.manifest.cues == nil,
+                  state.manifest.entries.allSatisfy({ $0.kind == .pdf || $0.kind == .page }) else { throw NativePackage.invalid }
+            try NotebookFilePackage.verifyObjects(state,in:source)
+            let entries = state.manifest.entries.filter { $0.kind == .page }
+            let note = state.manifest.document
+            guard entries.map(\.key) == note.pages.map({ $0.id.uuidString }) else { throw NativePackage.invalid }
+            let dir = try NotebookFilePackage.objects(source)
+            var validator = try DocumentValidation(note,images:[:])
+            var rows = [UUID:CommittedPage]()
+            for (page,entry) in zip(note.pages,entries) {
+                let row = try readPage(entry,directory:dir)
+                guard row.page == page,Self.supportsLiveInk(row),state.manifest.supportsColors(of:row),
+                      state.manifest.version >= 2 || !row.hasRotatedObjects else { throw NativePackage.invalid }
+                try validator.validate(row)
+                rows[page.id] = row
+            }
+            guard try NotebookFilePackage.verifiedDigest(source) == state.digest else { throw NativePackage.invalid }
+            return CloudVersion(state:state,rows:rows)
+        }
+        guard let result = try reconcileCloud(id,at:target,binding:binding,peer:version) else { throw NativePackage.invalid }
+        return result
+    }
+
+    func reconcileVersions(_ id:UUID, at url:URL) throws -> Set<UUID> {
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        var pages = Set<UUID>()
+        for version in NSFileVersion.unresolvedConflictVersionsOfItem(at:url) ?? [] {
+            let source = version.url
+            guard version.isConflict, !version.isResolved, source != url else { continue }
+            // Unsupported branches stay visible to Files. Only acknowledge
+            // a version after both the SQL commit and the binding succeeded.
+            if let merged = try? mergeCloudVersion(source,into:id) {
+                pages.formUnion(merged)
+                if version.isConflict && !version.isResolved { version.isResolved = true }
+            }
+        }
+        return pages
+    }
+
+    func clockForFullSave(_ snapshot:DocumentSnapshot, from old:NotebookFilePackage.State, link:FileLink) throws -> Data? {
+        guard link.external == true,old.manifest.document.id == snapshot.document.id,
+              let bytes = link.inkClock ?? old.manifest.inkClock else { return nil }
+        let clock = try decodeClock(bytes,note:old.manifest.document)
+        var updated = InkClock()
+        for page in snapshot.pages {
+            guard let prior = clock[page.page.id] else { continue }
+            let next = try values(page.strokes,prior:prior,local:true)
+            updated[page.page.id] = next.clock
+        }
+        return updated.isEmpty ? nil : try encoder.encode(updated)
+    }
+
+    private static func supportsLiveInk(_ page:CommittedPage) -> Bool {
+        page.layerOrder.isEmpty && page.lockedRefs == nil && page.images.isEmpty &&
+        page.strokes.allSatisfy { $0.link == nil }
+    }
+
+    func reconcileCloud(_ id:UUID, at url:URL, binding:FileLink, opening:Bool = false,
+                        peer:CloudVersion? = nil) throws -> Set<UUID>? {
+        guard binding.external == true, binding.fileDocumentID == id,
+              Self.cloudPath(url) != nil, LocalDocuments.isOutsideDocuments(url) else { return nil }
+        if peer == nil, try revision(id) == binding.revision {
+            let same = try Self.readSelectedFile(url) { actual in
+                let state = try NotebookFilePackage.read(actual)
+                guard state.digest == binding.digest, state.manifest.document.id == id else { return false }
+                if opening { try NotebookFilePackage.verifyObjects(state,in:actual) }
+                return true
+            }
+            if same {
+                if opening {
+                    try bind(id,at:url,writer:binding.writer,digest:binding.digest,revision:binding.revision,
+                             fileDocumentID:id,fileRevision:binding.fileRevision,retired:binding.retired,
+                             external:true,inkClock:binding.inkClock)
+                }
+                return []
+            }
+        }
+        return try Self.coordinatedWrite(url) { actual -> Set<UUID>? in
+            guard let current = try link(id),current.external == true,current.fileDocumentID == id,
+                  current.digest == binding.digest,current.revision == binding.revision,
+                  current.writer == binding.writer,
+                  ((try? current.url().standardizedFileURL.resolvingSymlinksInPath().path) ?? current.path) ==
+                    actual.standardizedFileURL.resolvingSymlinksInPath().path else {
+                throw NoteError.invalid("文稿在打开期间改变，请重新打开")
+            }
+            let state = try NotebookFilePackage.read(actual)
+            guard state.manifest.document.id == id else { return nil }
+            let receipt = try db.transaction { () -> (InkReceipt,Data?,Int)? in
+                try mergeCloud(id,at:actual,binding:current,disk:state,peer:peer)
+            }
+            guard let (result,clock,rev) = receipt else { return nil }
+            let written = result.publication
+            let hashes = Set(written.manifest.entries.map(\.sha256))
+            let replaced = state.manifest.entries.filter { !hashes.contains($0.sha256) }
+            let expired = state.digest == current.digest ? current.retired ?? [] : []
+            let retired = replaced.isEmpty ? expired : replaced
+            try bind(id,at:url,writer:current.writer,digest:written.digest,revision:rev,fileDocumentID:id,
+                     fileRevision:written.manifest.revision,retired:retired.isEmpty ? nil : retired,external:true,inkClock:clock)
+            if !replaced.isEmpty { NotebookFilePackage.retire(expired,after:written,in:actual) }
+            return result.changed
+        }
+    }
+
+    private func readPage(_ entry:NativePackage.Entry, directory:URL) throws -> CommittedPage {
+        let source = directory.appendingPathComponent(entry.sha256)
+        guard entry.size <= NativePackage.maxPage, try NotebookFilePackage.size(source) == entry.size else { throw NativePackage.invalid }
+        let input = try FileHandle(forReadingFrom:source)
+        defer { try? input.close() }
+        var data = Data()
+        while data.count < entry.size {
+            try Task.checkCancellation()
+            guard let next = try input.read(upToCount:min(131072,entry.size-data.count)), !next.isEmpty else { throw NativePackage.invalid }
+            data.append(next)
+        }
+        guard (try input.read(upToCount:1))?.isEmpty != false,
+              SHA256.hash(data:data).map({ String(format:"%02x",$0) }).joined() == entry.sha256 else { throw NativePackage.invalid }
+        return try decoder.decode(CommittedPage.self,from:data)
+    }
+
+    private func mergeCloud(_ id:UUID, at file:URL, binding:FileLink, disk:NotebookFilePackage.State,
+                            peer:CloudVersion?) throws -> (InkReceipt,Data?,Int)? {
+        let manifest = disk.manifest, local = try revision(id)
+        let note = try notebook(id)
+        guard note == manifest.document, manifest.fileWriter != nil,
+              manifest.audio == nil, manifest.cues == nil, try audioClips(in:id).isEmpty,
+              try tags(for:id) == (manifest.tags ?? []), local >= binding.revision,
+              manifest.entries.allSatisfy({ $0.kind == .page || $0.kind == .pdf }) else { return nil }
+        var hashes = Set(note.pages.compactMap(note.hash(for:)))
+        if let source = note.sourceHash { hashes.insert(source) }
+        guard hashes == Set(manifest.entries.filter { $0.kind == .pdf }.map(\.key)) else { return nil }
+        let entries = manifest.entries.filter { $0.kind == .page }
+        guard entries.map(\.key) == note.pages.map({ $0.id.uuidString }) else { return nil }
+        try NotebookFilePackage.verifyObjects(disk,in:file)
+        let directory = try NotebookFilePackage.objects(file)
+        let prior = try decodeClock(binding.inkClock,note:note)
+        let remote = try decodeClock(manifest.inkClock,note:note)
+        let same = binding.digest == disk.digest
+        let other = try decodeClock(peer?.state.manifest.inkClock,note:note)
+        if let peer {
+            let source = peer.state.manifest
+            guard source.document == note,source.tags == manifest.tags,
+                  Set(source.entries.filter { $0.kind == .pdf }.map(\.key)) == hashes else { throw NativePackage.invalid }
+        }
+        var validation = try DocumentValidation(note,images:[:])
+        var combined = InkClock(), updates = [CommittedPage](), changed = Set<UUID>()
+        var replace = [(CommittedPage,CommittedPage)](), preserve = false, received = 0
+        var oldLocal = [UUID](), oldRemote = [UUID](), common = 0
+        let legacy = (!same && manifest.inkClock == nil && binding.inkClock == nil) ||
+                     (same && peer != nil && peer?.state.manifest.inkClock == nil && binding.inkClock == nil)
+        let legacyRevision = peer?.state.manifest.revision ?? manifest.revision
+        var diskCheck = try DocumentValidation(note,images:[:])
+        // On the common path only load pages touched by this batch of local
+        // addStroke commands. A structural change still goes to the full writer.
+        var touched:Set<String>?
+        if same,peer == nil,local > binding.revision,manifest.inkClock != nil {
+            let ids = try db.query("""
+                SELECT s.page FROM operations o JOIN strokes s ON s.id=o.target
+                WHERE o.doc=? AND o.revision>? AND o.command='addStroke'
+                """,[.text(id.uuidString),.int(Int64(binding.revision))]) {
+                    String(cString:sqlite3_column_text($0,0))
+                }
+            if ids.count == local-binding.revision { touched = Set(ids); combined = remote }
+        }
+        for (page,entry) in zip(note.pages,entries) {
+            try Task.checkCancellation()
+            if let touched,!touched.contains(entry.key) { continue }
+            let here = try committedPage(page)
+            let there = try readPage(entry,directory:directory)
+            guard here.page == there.page, Self.supportsLiveInk(here),Self.supportsLiveInk(there),
+                  here.textBoxes == there.textBoxes,here.shapes == there.shapes,
+                  manifest.supportsColors(of:there), manifest.version >= 2 || !there.hasRotatedObjects else { return nil }
+            try diskCheck.validate(there)
+            let diskValues = try values(there.strokes,prior:remote[page.id],local:false)
+            var localValues = try values(here.strokes,prior:same ? diskValues.clock : prior[page.id],local:true)
+            if legacy {
+                let branch = peer?.rows[page.id] ?? there
+                let prefix = zip(here.strokes,branch.strokes).prefix(while:{ $0 == $1 }).count
+                common += prefix
+                let mine = here.strokes.dropFirst(prefix), theirs = branch.strokes.dropFirst(prefix)
+                guard mine.allSatisfy({$0.fragmentOf == nil}),theirs.allSatisfy({$0.fragmentOf == nil}) else { return nil }
+                oldLocal += mine.map(\.id); oldRemote += theirs.map(\.id)
+            }
+            // When the checkpoint matches the file, the local state already
+            // includes all its edits, including an intentional undo.
+            if !same { try localValues.join(diskValues,preserve:&preserve) }
+            if let branch = peer?.rows[page.id] {
+                guard branch.textBoxes == here.textBoxes,branch.shapes == here.shapes else { return nil }
+                let incoming = try values(branch.strokes,prior:other[page.id],local:false)
+                try localValues.join(incoming,preserve:&preserve)
+            }
+            let rows = localValues.rows
+            if !localValues.clock.isEmpty { combined[page.id] = localValues.clock }
+            let result = CommittedPage(page:page,strokes:rows,textBoxes:here.textBoxes,shapes:here.shapes)
+            guard manifest.version >= 2 || !result.hasRotatedObjects else { return nil }
+            try validation.validate(result)
+            if result != here {
+                let mine = Set(here.strokes.map(\.id))
+                received += max(1,rows.filter { !mine.contains($0.id) }.count)
+                changed.insert(page.id)
+                replace.append((here,result))
+            }
+            if result != there { updates.append(result) }
+        }
+        if legacy {
+            // A pre-clock writer only provides a safe bridge if both tails
+            // balance exactly against one common revision, and every departing
+            // local stroke has an uninterrupted addStroke in local history.
+            guard local >= oldLocal.count, legacyRevision >= oldRemote.count,
+                  local-oldLocal.count == legacyRevision-oldRemote.count,
+                  Set(oldLocal).isDisjoint(with:oldRemote), !oldRemote.isEmpty,
+                  oldLocal.isEmpty || common > 0 else { return nil }
+            if !oldLocal.isEmpty {
+                let suffix = try db.query("""
+                    SELECT target FROM operations WHERE doc=? AND revision>? AND command='addStroke'
+                    AND target IS NOT NULL AND undoneBy IS NULL
+                    """,[.text(id.uuidString),.int(Int64(local-oldLocal.count))]) {
+                    String(cString:sqlite3_column_text($0,0))
+                }
+                guard suffix.count == oldLocal.count,Set(suffix) == Set(oldLocal.map(\.uuidString)) else { return nil }
+                preserve = true
+            }
+            for stroke in oldRemote {
+                guard try db.query("SELECT 1 FROM stroke_order WHERE stroke=?",[.text(stroke.uuidString)],read:{_ in true}).isEmpty else { return nil }
+            }
+        }
+        let bytes = try encoder.encode(combined)
+        guard bytes.count <= 8*1024*1024, local < Int.max-received else { throw NativePackage.invalid }
+        let revision = max(local+received,manifest.revision,peer?.state.manifest.revision ?? 0)
+        func remember(_ pages:[String], at revision:Int) throws {
+            // Multiple provider notifications for one conflict must not
+            // manufacture a new version for the same set of pages.
+            let label = String(localized:"同步前的笔迹")
+            let versions = try db.query("""
+                SELECT id FROM notebook_versions WHERE doc=? AND label=? AND revision=? AND pageCount=?
+                """,[.text(id.uuidString),.text(label),.int(Int64(revision)),.int(Int64(pages.count))]) {
+                String(cString:sqlite3_column_text($0,0))
+            }
+            for version in versions {
+                let saved = try db.query("SELECT hash FROM version_pages WHERE version=? ORDER BY position",[.text(version)]) {
+                    String(cString:sqlite3_column_text($0,0))
+                }
+                if pages == saved { return }
+            }
+            _ = try recordVersion(note,revision:revision,audio:[],cues:[],tags:manifest.tags ?? [],pageHashes:pages,
+                                  name:label,assets:["pdf":hashes])
+        }
+        if preserve && !replace.isEmpty {
+            try remember(note.pages.map { try retainVersionPage(encoder.encode(committedPage($0))) },at:local)
+        }
+        if preserve && !same && !updates.isEmpty {
+            try remember(entries.map { try retainVersionPage(encoder.encode(readPage($0,directory:directory))) },at:manifest.revision)
+        }
+        if preserve,let peer,replace.isEmpty || legacy {
+            try remember(note.pages.map { page in
+                guard let branch = peer.rows[page.id] else { throw NativePackage.invalid }
+                return try retainVersionPage(encoder.encode(branch))
+            },at:peer.state.manifest.revision)
+        }
+        for (before,after) in replace { try installInk(before,after) }
+        if revision != local {
+            try db.run("UPDATE docs SET revision=? WHERE id=?",[.int(Int64(revision)),.text(id.uuidString)])
+        }
+        guard try NotebookFilePackage.verifiedDigest(file) == disk.digest else {
+            throw NoteError.invalid("文稿在打开期间改变，请重新打开")
+        }
+        let publication:NotebookFilePackage.State
+        if !updates.isEmpty || (combined != remote && (manifest.inkClock != nil || local != binding.revision || peer != nil)) {
+            publication = try NotebookFilePackage.update(disk,at:file,pages:updates,revision:revision,cues:nil,
+                                                         writer:UUID(),position:manifest.readingPosition,inkClock:bytes)
+        } else { publication = disk }
+        return (InkReceipt(publication:publication,changed:changed),bytes,revision)
+    }
+
+    private func installInk(_ before:CommittedPage,_ after:CommittedPage) throws {
+        let page = Value.text(before.page.id.uuidString)
+        let existing = Dictionary(uniqueKeysWithValues:before.strokes.map { ($0.id,$0) })
+        let incoming = Set(after.strokes.map(\.id))
+        for mark in before.strokes where !incoming.contains(mark.id) {
+            try db.run("DELETE FROM strokes WHERE id=? AND page=?",[.text(mark.id.uuidString),page])
+        }
+        for mark in after.strokes where existing[mark.id] != mark {
+            let args:[Value] = [.blob(try encoder.encode(mark)),.text(mark.id.uuidString),page]
+            if existing[mark.id] == nil {
+                try db.run("INSERT INTO strokes(payload,id,page) VALUES(?,?,?)",args)
+            } else {
+                try db.run("UPDATE strokes SET payload=? WHERE id=? AND page=?",args)
+            }
+        }
+        let actual = try strokes(on:before.page.id)
+        if actual != after.strokes {
+            // Reposition only the suffix whose paint order changed. Keep slots
+            // for removed IDs so an undo on an unrelated page remains usable.
+            let skip = zip(actual,after.strokes).prefix(while:{ $0 == $1 }).count
+            for stroke in after.strokes.dropFirst(skip) {
+                let target:[Value] = [.text(stroke.id.uuidString)]
+                try db.run("DELETE FROM fragment_order WHERE child=?",target)
+                try db.run("UPDATE stroke_order SET sequence=(SELECT max(sequence)+1 FROM stroke_order) WHERE stroke=?",target)
+            }
+            guard try strokes(on:before.page.id) == after.strokes else { throw NativePackage.invalid }
+        }
+    }
+}

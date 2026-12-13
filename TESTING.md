@@ -6,7 +6,7 @@ Run this command from the directory containing `Package.swift` on an Apple silic
 swift test -c release --filter DataIntegrityTests
 ```
 
-Expect **12 XCTest cases with zero failures and zero skips**. Each case creates its own temporary library and generates the documents, images or PDFs it needs. The tests run offline, without a signing identity, simulator, iPad or personal notebooks.
+Expect **25 XCTest cases with zero failures and zero skips**. Each case creates its own temporary library and generates the documents, images or PDFs it needs. The tests run offline, without a signing identity, simulator, iPad or personal notebooks.
 
 ## What the tests check
 
@@ -17,6 +17,11 @@ Expect **12 XCTest cases with zero failures and zero skips**. Each case creates 
 | [Migration and backups](Tests/DataIntegrity/BackupRecoveryTests.swift) | 4 | Failed migrations roll back and retry without duplicating ink. Restore rejects broken links and missing originals. A backup taken during writing restores a consistent sequence of committed strokes. |
 | [Page history and export](Tests/DataIntegrity/PageIntegrityTests.swift) | 1 | After inserting, duplicating, moving and deleting pages, undo and redo survive reopening. Page IDs, ink, the cover and the rendered PDF agree. |
 | [Two windows](Tests/DataIntegrity/WindowPublicationTests.swift) | 1 | Reopening a notebook while another session saves its reading position preserves both positions, the ink and a single copy of the notebook. |
+| [Stroke geometry](Tests/DataIntegrity/LiveInkTests.swift) | 2 | The final stroke retains its visible geometry through lift and late input estimates. Dots stay visible. |
+| [Ink merging and recovery](Tests/DataIntegrity/CloudInkMergeTests.swift) | 4 | Two sets of additions survive equal revision numbers. Remote deletion leaves prior undo available. Save and backup preserve erasures and recoverable PDF versions. |
+| [Concurrent edits](Tests/DataIntegrity/LiveInkPeerTests.swift) | 7 | Two independent stores converge after incomplete transfers, moves, color changes, partial and whole erasures, undo, replay and conflicts. |
+
+The merge tests use temporary directories and synthetic notebooks. They simulate delivery in different orders without an iCloud account. To run the 13 handwriting tests alone, use `swift test -c release --filter LiveInkTests`.
 
 ## Concurrent ZIP extraction
 
@@ -28,10 +33,14 @@ python3 -B Tools/check_zip_concurrency.py
 
 The test builds the C library in a temporary directory and calls `ng_unzip` directly. For each of Stored and Deflate, Python first verifies eight distinct 8 MiB payloads and their CRCs. Expect 8/8 serial and 16/16 parallel calls per method, with zero CRC failures and zero incorrect outputs. Each parallel round starts eight workers together and checks the extracted bytes against the original SHA-256 digests in separate directories.
 
-The test also covers mixed archives, cancellation during a write, path traversal, the extraction budget and invalid CRCs. It runs separately from the 12 Swift tests.
+The test also covers mixed archives, cancellation during a write, path traversal, the extraction budget and invalid CRCs. It runs separately from the 25 Swift tests.
 
 ## Scope
 
 These tests exercise the storage and rendering engines. Reopening uses a new store instance, sometimes with an empty index. The migration test reconstructs the version 4 catalog failure in a temporary database and verifies recovery through schema version 32. It covers one migration path.
 
-Process termination, cloud synchronization, the iPad interface and Apple Pencil input require separate checks.
+## Check delivery on two iPads
+
+Use a disposable notebook in iCloud Drive and open the same file on both iPads. Add a distinct mark on each, then keep the pages open. After iCloud delivers both changes, each mark should appear exactly once on each device. Close and reopen the file to confirm the result. Use a new test page to check erasing one stroke while the other iPad moves it.
+
+Host tests exercise local storage. Network delivery time, the iPad interface, process termination and Apple Pencil input require separate checks.

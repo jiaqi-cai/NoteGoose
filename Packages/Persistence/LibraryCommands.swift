@@ -79,6 +79,16 @@ extension NotebookStore {
 
     public func perform(_ commands: [LibraryCommand]) throws {
         try db.transaction { for command in commands { try apply(command) } }
+        // A batch may restore the same document before commit.
+        var discarded = Set<UUID>()
+        for command in commands {
+            switch command {
+            case .trash(let id): discarded.insert(id)
+            case .restore(let id): discarded.remove(id)
+            default: break
+            }
+        }
+        for id in discarded { discardSearchIndex(for:id) }
     }
 
     private func apply(_ command:LibraryCommand) throws {

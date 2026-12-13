@@ -2,6 +2,7 @@ import CSQLite
 import CryptoKit
 import DocumentCore
 import Foundation
+import ImageEngine
 import NativeDocumentIO
 
 extension NotebookStore {
@@ -119,6 +120,7 @@ extension NotebookStore {
         }
         for filename in ["notes.sqlite","reading.sqlite"] {
             let candidate = try Database(scratch.appendingPathComponent(filename),readOnly:true)
+            candidate.limitReadSize(NativePackage.maxManifest)
             try candidate.run("PRAGMA trusted_schema=OFF")
             let baseline = try Database(clean.appendingPathComponent(filename),readOnly:true)
             func version(_ db:Database) throws -> Int32? { try db.query("PRAGMA user_version") { sqlite3_column_int($0,0) }.first }
@@ -126,9 +128,13 @@ extension NotebookStore {
             let fingerprint = SHA256.hash(data:Data(statements.joined(separator:"\0").utf8)).map { String(format:"%02x",$0) }.joined()
             let legacy = storedVersion.flatMap { historical[filename]?[$0] } == fingerprint
             let current = try storedVersion == version(baseline) && statements == schema(baseline)
-            guard legacy || current else {
+            guard let storedVersion, legacy || current else {
                 throw NoteError.invalid("备份中的数据库版本或结构无法识别")
             }
+            // Allow a full page plus SQLite row metadata. Leave unrelated
+            // connections, including the live library, at their original limits.
+            candidate.limitReadSize(NativePackage.maxPage + NativePackage.maxManifest)
+            try validateRecordSizes(candidate,reading:filename=="reading.sqlite",version:storedVersion)
             let integrity = try candidate.query("PRAGMA integrity_check(1)") { String(cString:sqlite3_column_text($0,0)) }
             guard integrity == ["ok"], try candidate.query("PRAGMA foreign_key_check",read:{ _ in true }).isEmpty else {
                 throw NoteError.invalid("备份数据库未通过完整性检查")
@@ -144,7 +150,11 @@ extension NotebookStore {
                 guard resourceNames == Set(entries.filter { $0.kind == .pdf || $0.kind == .image || $0.kind == .audio }.map(\.path)) else {
                     throw NoteError.invalid("备份资源与资料库快照不匹配")
                 }
-                if (storedVersion ?? 0) >= 23 {
+                var images = [String:ImageResource]()
+                for entry in entries where entry.kind == .image {
+                    images[entry.hash] = try ImageSource(scratch.appendingPathComponent(entry.path)).resource
+                }
+                if storedVersion >= 23 {
                     _ = try candidate.query("SELECT id,hash,payload FROM doc_audio") { row in
                         let clip = try PropertyListDecoder().decode(DocumentAudio.self,from:Database.data(row,2))
                         guard clip.id.uuidString == String(cString:sqlite3_column_text(row,0)),
@@ -154,17 +164,18 @@ extension NotebookStore {
                         }
                     }
                 }
-                if (storedVersion ?? 0) >= 24, try !candidate.query("SELECT 1 FROM recording_drafts LIMIT 1",read:{ _ in true }).isEmpty {
+                if storedVersion >= 24, try !candidate.query("SELECT 1 FROM recording_drafts LIMIT 1",read:{ _ in true }).isEmpty {
                     throw NoteError.invalid("备份中存在未封存的录音")
                 }
-                if (storedVersion ?? 0) >= 31 {
+                if storedVersion >= 31 {
                     // TEXT PRIMARY KEY alone permits NULL in a SQLite rowid table.
                     guard try candidate.query("SELECT 1 FROM notebook_versions WHERE id IS NULL LIMIT 1",read:{ _ in true }).isEmpty else {
                         throw NoteError.invalid("历史版本身份损坏")
                     }
-                    try NotebookStore.validateHistory(in:candidate)
+                    do { try NotebookStore.validateHistory(in:candidate,images:images) }
+                    catch is DecodingError { throw NoteError.invalid("备份数据库未通过完整性检查") }
                 }
-                if (storedVersion ?? 0) >= 32 {
+                if storedVersion >= 32 {
                     _ = try candidate.query("SELECT id,hash,doc FROM shared_deliveries") { row in
                         guard let id = sqlite3_column_text(row,0), UUID(uuidString:String(cString:id)) != nil,
                               NativePackage.validHash(String(cString:sqlite3_column_text(row,1))),
@@ -173,7 +184,8 @@ extension NotebookStore {
                         }
                     }
                 }
-                try validateBackupContents(candidate,resources:resourceNames)
+                do { try validateBackupContents(candidate,resources:resourceNames,images:images) }
+                catch is DecodingError { throw NoteError.invalid("备份数据库未通过完整性检查") }
             } else {
                 _ = try candidate.query("SELECT document FROM visits") { row in
                     guard let key = sqlite3_column_text(row,0),UUID(uuidString:String(cString:key)) != nil else {
@@ -184,42 +196,109 @@ extension NotebookStore {
         }
     }
 
+    // BLOB length uses SQLite's record header. Do this before any query
+    // materializes a payload or passes its bytes to a property list decoder.
+    // Use the exchange format's limits per manifest or page, never per library.
+    private static func validateRecordSizes(_ db:Database,reading:Bool,version:Int32) throws {
+        var metadata = [("positions","anchor"),("window_positions","anchor"),("workspaces","tabs")]
+        var payloads = [(String,String)]()
+        if !reading {
+            metadata = [("docs","metadata")]
+            payloads = [("strokes","payload"),("page_shapes","payload"),("text_boxes","payload"),
+                        ("page_images","payload"),("element_favorites","payload"),("ink_clipboard","payload"),
+                        ("operations","detail"),("redo_stack","forward")]
+            if version >= 23 { metadata += [("doc_audio","payload"),("audio_cues","payload")] }
+            if version >= 24 { metadata += [("recording_drafts","payload"),("recording_cues","payload")] }
+            if version >= 27 { metadata.append(("pdf_templates","page")) }
+            if version >= 31 {
+                metadata.append(("notebook_versions","metadata"))
+                payloads.append(("version_payloads","content"))
+            }
+        }
+        for (fields,maximum) in [(metadata,NativePackage.maxManifest),(payloads,NativePackage.maxPage)] {
+            for (table,column) in fields {
+                let sql = """
+                    SELECT 1 FROM \(table) WHERE \(column) IS NOT NULL AND
+                      (typeof(\(column)) != 'blob' OR length(\(column)) NOT BETWEEN 1 AND ?) LIMIT 1
+                    """
+                guard try db.query(sql,[.int(Int64(maximum))],read:{ _ in true }).isEmpty else {
+                    throw NoteError.invalid("备份数据库未通过完整性检查")
+                }
+            }
+        }
+    }
+
     // SQLite's foreign keys do not describe the identities stored in binary
     // property lists or the inner join that determines which ink is visible.
-    private static func validateBackupContents(_ db:Database,resources:Set<String>) throws {
+    private static func validateBackupContents(_ db:Database,resources:Set<String>,images:[String:ImageResource]) throws {
         let invalid = NoteError.invalid("备份数据库未通过完整性检查")
         let decoder = PropertyListDecoder()
         guard try db.query("SELECT 1 FROM strokes LEFT JOIN stroke_order ON stroke=id WHERE sequence IS NULL LIMIT 1",read:{ _ in true }).isEmpty else {
             throw invalid
         }
-        _ = try db.query("SELECT docs.id,metadata,library.doc,revision FROM docs LEFT JOIN library ON library.doc=docs.id") { row in
+        _ = try db.query("SELECT hash,width,height FROM image_resources") { row in
+            guard let key = sqlite3_column_text(row,0),let image = images[String(cString:key)],
+                  sqlite3_column_type(row,1) == SQLITE_INTEGER,sqlite3_column_type(row,2) == SQLITE_INTEGER,
+                  image.pixelWidth == sqlite3_column_int64(row,1),image.pixelHeight == sqlite3_column_int64(row,2) else { throw invalid }
+        }
+        _ = try db.query("SELECT docs.id,metadata,library.doc,revision,docs.hash FROM docs LEFT JOIN library ON library.doc=docs.id") { row in
             guard let id = sqlite3_column_text(row,0),sqlite3_column_type(row,2) != SQLITE_NULL,
-                  sqlite3_column_int64(row,3) >= 0 else { throw invalid }
-            let book = try decoder.decode(Notebook.self,from:Database.data(row,1))
-            let pages = try db.query("SELECT id FROM pages WHERE doc=?",[.text(book.id.uuidString)]) { page in
-                guard let key = sqlite3_column_text(page,0) else { throw invalid }
-                return String(cString:key)
+                  sqlite3_column_type(row,3) == SQLITE_INTEGER,(0..<Int64.max).contains(sqlite3_column_int64(row,3)),
+                  let book = try? decoder.decode(Notebook.self,from:Database.data(row,1)),
+                  book.id.uuidString == String(cString:id),
+                  book.sourceHash == sqlite3_column_text(row,4).map({ String(cString:$0) }) else { throw invalid }
+            let key = Value.text(book.id.uuidString)
+            var validation = try DocumentValidation(book,images:images) {
+                try detachedPageIDs(in:db,document:book.id)
             }
-            guard book.id.uuidString == String(cString:id),!pages.isEmpty,pages.count == book.pages.count,
-                  Set(pages) == Set(book.pages.map { $0.id.uuidString }) else { throw invalid }
+            let pages = Dictionary(uniqueKeysWithValues:book.pages.map { ($0.id.uuidString,$0) })
+            let stored = try db.query("SELECT id FROM pages WHERE doc=?",[key]) { page in
+                guard let id = sqlite3_column_text(page,0) else { throw invalid }
+                return String(cString:id)
+            }
+            guard pages.count == stored.count,Set(pages.keys) == Set(stored) else { throw invalid }
             let hashes = book.pages.compactMap(book.hash(for:)) + [book.sourceHash].compactMap { $0 }
             guard hashes.allSatisfy({ resources.contains("assets/"+$0+".pdf") }) else {
                 throw NoteError.invalid("备份笔记本引用了无效原件")
             }
-        }
-        func objects<T: Decodable & Identifiable>(_ type:T.Type,query:String) throws where T.ID == UUID {
-            _ = try db.query(query) { row in
-                guard let id = sqlite3_column_text(row,0),
-                      let object = try? decoder.decode(type,from:Database.data(row,1)),
-                      object.id.uuidString == String(cString:id) else { throw invalid }
-                if let image = object as? PageImage {
-                    guard let hash = sqlite3_column_text(row,2),image.resource.hash == String(cString:hash) else { throw invalid }
+
+            // Stream one object at a time instead of retaining a decoded library.
+            func objects<T:Decodable>(_ table:String,as object:(T)->PageObject) throws {
+                let hash = table == "page_images" ? ",o.hash" : ""
+                let sql = "SELECT o.id,o.page,o.payload\(hash) FROM \(table) o JOIN pages p ON o.page=p.id WHERE p.doc=?"
+                _ = try db.query(sql,[key]) { item in
+                    guard let id = sqlite3_column_text(item,0),let page = pages[String(cString:sqlite3_column_text(item,1))],
+                          let value = try? decoder.decode(T.self,from:Database.data(item,2)) else { throw invalid }
+                    let decoded = object(value)
+                    guard decoded.ref.id.uuidString == String(cString:id) else { throw invalid }
+                    if case let .image(image) = decoded {
+                        guard image.resource.hash == String(cString:sqlite3_column_text(item,3)) else { throw invalid }
+                    }
+                    try validation.validate(decoded,on:page)
+                }
+            }
+            try objects("strokes",as:PageObject.ink)
+            try objects("text_boxes",as:PageObject.text)
+            try objects("page_shapes",as:PageObject.shape)
+            try objects("page_images",as:PageObject.image)
+
+            for table in ["page_layers","object_locks"] {
+                let position = table == "page_layers" ? ",o.position" : ""
+                let sql = "SELECT o.page,o.kind,o.object\(position) FROM \(table) o JOIN pages p ON o.page=p.id WHERE p.doc=?"
+                _ = try db.query(sql,[key]) { item in
+                    let object = String(cString:sqlite3_column_text(item,2))
+                    guard let page = pages[String(cString:sqlite3_column_text(item,0))],
+                          let kind = LayerRef.Kind(rawValue:String(cString:sqlite3_column_text(item,1))),
+                          let id = UUID(uuidString:object),id.uuidString == object else { throw invalid }
+                    if table == "page_layers" {
+                        guard sqlite3_column_type(item,3) == SQLITE_INTEGER,
+                              (0..<Int64.max).contains(sqlite3_column_int64(item,3)) else { throw invalid }
+                        try validation.validateSlot(LayerRef(kind,id),on:page.id)
+                    } else {
+                        try validation.validateLock(LayerRef(kind,id),on:page.id)
+                    }
                 }
             }
         }
-        try objects(Stroke.self,query:"SELECT id,payload FROM strokes")
-        try objects(TextBox.self,query:"SELECT id,payload FROM text_boxes")
-        try objects(PageShape.self,query:"SELECT id,payload FROM page_shapes")
-        try objects(PageImage.self,query:"SELECT id,payload,hash FROM page_images")
     }
 }

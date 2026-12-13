@@ -20,6 +20,12 @@ public enum LocalDocuments {
         return false
     }
 
+    /// A resolved bookmark may have followed a move into another local library.
+    public static func isOutsideDocuments(_ url:URL, documents:URL = .documentsDirectory) -> Bool {
+        let root = documents.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+        return !url.standardizedFileURL.resolvingSymlinksInPath().pathComponents.starts(with:root)
+    }
+
     public static func contains(_ url:URL, in home:URL) -> Bool {
         let root = home.standardizedFileURL.resolvingSymlinksInPath().pathComponents
         let path = url.standardizedFileURL.resolvingSymlinksInPath().pathComponents
@@ -138,34 +144,25 @@ extension NotebookStore {
         try pruneMissingWorkingFiles(in:folder)
     }
 
-    /// The app's library lists only packages discovered in its current home.
-    /// General store clients may also keep open external provider documents.
-    public func reconciledFileCatalog(in folder:URL,includingExternal:Bool = true,
+    /// Omit the filter for a whole-store inventory. App clients supply a
+    /// policy: home only, or home plus individually authorized documents.
+    /// Never enumerate or download the contents of bookmarked directories.
+    public func reconciledFileCatalog(in folder:URL,includingExternal:Bool? = nil,
                                       onUnreadable:(@Sendable (URL,Error) async throws -> Void)? = nil,
                                       inspectPDF:@escaping @Sendable (URL)throws->[NotePage]) async throws -> LibraryCatalog {
         let scan = try await scanWorkingFiles(in:folder,onUnreadable:onUnreadable,inspectPDF:inspectPDF)
-        var present = try liveWorkingDocumentIDs(checked:scan.checked)
-        if !includingExternal {
-            // A conflict copy may have been created after enumeration started.
-            // Recheck only the extra bindings, keeping outside libraries hidden.
-            for id in present.subtracting(scan.discovered) {
-                guard let url = try workingFile(for:id), LocalDocuments.contains(url,in:folder),
-                      !scan.unreadable.contains(url.standardizedFileURL.resolvingSymlinksInPath()) else {
-                    present.remove(id)
-                    continue
-                }
-            }
-        }
+        let present = try liveWorkingDocumentIDs(checked:scan.checked,home:includingExternal == nil ? nil : folder,
+            includingExternal:includingExternal == true,unreadable:scan.unreadable)
         return try LibraryCatalog(folders:[],entries:catalog().entries.filter { !$0.trashed && present.contains($0.id) })
     }
 
     private func scanWorkingFiles(in folder:URL,onUnreadable:(@Sendable (URL,Error) async throws -> Void)? = nil,
                                   inspectPDF:@escaping @Sendable (URL)throws->[NotePage]) async throws
-        -> (checked:[UUID:URL],discovered:Set<UUID>,unreadable:Set<URL>) {
+        -> (checked:[UUID:URL],unreadable:Set<URL>) {
         let files = try LocalDocuments.workingPackages(in:folder)
         let known = try indexedWorkingFiles()
         var checked = [UUID:URL]()
-        var opened = Set<UUID>(), unreadable = Set<URL>()
+        var opened = false, unreadable = Set<URL>()
         for file in files {
             try Task.checkCancellation()
             do {
@@ -176,14 +173,14 @@ extension NotebookStore {
                 }
                 // Opening a changed file can suspend and rebind other documents.
                 // Only reuse resolved paths after an entirely unchanged scan.
-                let book = try await openWorkingFile(file,preservingConflictsIn:folder,inspectPDF:inspectPDF)
-                opened.insert(book.id)
+                _ = try await openWorkingFile(file,preservingConflictsIn:folder,inspectPDF:inspectPDF)
+                opened = true
             } catch {
                 guard let onUnreadable, !(error is CancellationError) else { throw error }
                 try await onUnreadable(file,error)
                 unreadable.insert(file.standardizedFileURL.resolvingSymlinksInPath())
             }
         }
-        return (opened.isEmpty ? checked : [:],opened.union(checked.keys),unreadable)
+        return (opened ? [:] : checked,unreadable)
     }
 }

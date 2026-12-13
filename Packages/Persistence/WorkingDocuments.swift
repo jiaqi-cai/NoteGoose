@@ -40,18 +40,32 @@ private actor DocumentOpenQueue {
 }
 
 extension NotebookStore {
-    private struct FileLink: Codable {
+    struct FileLink: Codable {
         var bookmark: Data
         let writer: UUID
         var digest: Data
         var revision: Int
         var fileRevision: Int?
+        // The link's filename identifies the local row. A Files duplicate may
+        // still carry its source UUID until its first content publication.
+        var fileDocumentID: UUID?
         var path: String? = nil
+        // Explicit per-document consent. A stale link outside the current
+        // home (e.g. a restored library) is not itself an external selection.
+        var external: Bool? = nil
         // Private to this writer. Never trust an imported package to name files to remove.
         var retired: [NativePackage.Entry]? = nil
+        var inkClock: Data? = nil
 
-        func accepts(_ state: NotebookFilePackage.State, localRevision: Int) -> Bool {
-            if digest == state.digest { return true }
+        func accepts(_ state: NotebookFilePackage.State, localID: UUID, localRevision: Int) -> Bool {
+            let actual = state.manifest.document.id
+            // An older checkpoint did not record the UUID, but its exact
+            // manifest checksum still authenticates an unedited duplicate.
+            if digest == state.digest { return fileDocumentID == nil || actual == fileDocumentID }
+            // After editing a duplicate, publication changes the embedded ID
+            // to the local one. A crash can interrupt this single transition.
+            let publishedCopy = actual == localID && state.manifest.revision > revision
+            guard actual == (fileDocumentID ?? localID) || publishedCopy else { return false }
             // A crash may leave a fully published manifest but the previous
             // binding, including when only its reading position changed.
             return state.manifest.fileWriter == writer && state.manifest.revision >= (fileRevision ?? revision)
@@ -62,23 +76,40 @@ extension NotebookStore {
             var stale = false
             return try URL(resolvingBookmarkData:bookmark,options:.withoutUI,relativeTo:nil,bookmarkDataIsStale:&stale)
         }
+
+        func availableURL() -> URL? {
+            guard let url = try? url() else { return nil }
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            return FileManager.default.fileExists(atPath:url.path) ? url : nil
+        }
+
+        func visible(_ url:URL, in home:URL?, includingExternal:Bool) -> Bool {
+            guard let home, !LocalDocuments.contains(url,in:home) else { return true }
+            return includingExternal && external == true && LocalDocuments.isOutsideDocuments(url)
+        }
     }
 
     private var linksDirectory: URL { root.appendingPathComponent("DocumentLinks",isDirectory:true) }
     private func linkURL(_ id: UUID) -> URL { linksDirectory.appendingPathComponent(id.uuidString) }
-    private func link(_ id: UUID) throws -> FileLink? {
+    func link(_ id: UUID) throws -> FileLink? {
         let url = linkURL(id)
         guard FileManager.default.fileExists(atPath:url.path) else { return nil }
         return try decoder.decode(FileLink.self,from:Data(contentsOf:url))
     }
-    private func bind(_ id: UUID, at url: URL, writer: UUID, digest: Data, revision: Int,
-                      fileRevision: Int? = nil, retired:[NativePackage.Entry]? = nil) throws {
+    func bind(_ id: UUID, at url: URL, writer: UUID, digest: Data, revision: Int, fileDocumentID: UUID?,
+                      fileRevision: Int? = nil, retired:[NativePackage.Entry]? = nil, external:Bool = false, inkClock:Data? = nil) throws {
         let bookmark = try url.bookmarkData(options:.minimalBookmark,includingResourceValuesForKeys:nil,relativeTo:nil)
         let path = url.standardizedFileURL.resolvingSymlinksInPath().path
         let link = FileLink(bookmark:bookmark,writer:writer,digest:digest,revision:revision,fileRevision:fileRevision ?? revision,
-                            path:path,retired:retired)
+                            fileDocumentID:fileDocumentID,path:path,external:external ? true : nil,retired:retired,inkClock:inkClock)
         try FileManager.default.createDirectory(at:linksDirectory,withIntermediateDirectories:true)
         try encoder.encode(link).write(to:linkURL(id),options:.atomic)
+    }
+
+    private func unbind(_ id: UUID) throws {
+        try FileManager.default.removeItem(at:linkURL(id))
+        discardSearchIndex(for:id)
     }
 
     public func workingFile(for id: UUID) throws -> URL? { try link(id)?.url() }
@@ -94,8 +125,11 @@ extension NotebookStore {
         guard FileManager.default.fileExists(atPath:linksDirectory.path) else { return nil }
         let path = url.standardizedFileURL.resolvingSymlinksInPath().path
         func matching(_ id:UUID) throws -> (UUID,FileLink)? {
-            guard let value = try link(id), let current = try? value.url(),
-                  current.standardizedFileURL.resolvingSymlinksInPath().path == path else { return nil }
+            guard let value = try link(id) else { return nil }
+            // A fresh picker grant can replace an expired bookmark at the
+            // same path. The manifest and all objects are verified before use.
+            let current = (try? value.url())?.standardizedFileURL.resolvingSymlinksInPath().path
+            guard (current ?? (value.external == true ? value.path : nil)) == path else { return nil }
             return (id,value)
         }
         if let match = try matching(preferred) { return match }
@@ -109,14 +143,29 @@ extension NotebookStore {
         return nil
     }
 
-    private func revision(_ id: UUID) throws -> Int {
+    // A missing provider item can still own its address and pending edits.
+    // Explicit copies must have an independent name even when bytes match.
+    func importTarget(in directory:URL,stem:String,preferred:UUID) throws -> URL {
+        let clean = Self.documentFilename(stem)
+        var suffix = 1
+        while true {
+            try Task.checkCancellation()
+            let name = suffix == 1 ? clean : "\(clean) (\(suffix))"
+            let file = directory.appendingPathComponent(name + NotebookFileKind.working.suffix,isDirectory:true)
+            if !FileManager.default.fileExists(atPath:file.path),
+               try existingBinding(at:file,preferred:preferred) == nil { return file }
+            suffix += 1
+        }
+    }
+
+    func revision(_ id: UUID) throws -> Int {
         guard let n = try db.query("SELECT revision FROM docs WHERE id=?",[.text(id.uuidString)],read:{ Int(sqlite3_column_int64($0,0)) }).first else {
             throw NoteError.invalid("找不到文稿的本机编辑记录")
         }
         return n
     }
 
-    private static func coordinatedWrite<T>(_ url: URL, _ write: (URL) throws -> T) throws -> T {
+    nonisolated static func coordinatedWrite<T>(_ url: URL, _ write: (URL) throws -> T) throws -> T {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
         var error: NSError?, result: Result<T,Error>?
@@ -128,13 +177,17 @@ extension NotebookStore {
 
     /// Publish the package first, then its rebuildable local binding. Never
     /// replace an unrelated file, including a name collision during migration.
-    public func createWorkingFile(_ id: UUID, in folder: URL) throws -> URL {
+    public func createWorkingFile(_ id: UUID, in folder: URL, external:Bool = false) throws -> URL {
         if let existing = try workingFile(for:id) { try saveWorkingFile(id); return existing }
         let snapshot = try snapshot(id), position = try readingPosition(for:id)
         let fm = FileManager.default
         let stem = Self.documentFilename(snapshot.document.title)
-        try fm.createDirectory(at:folder,withIntermediateDirectories:true)
+        let access = external && folder.startAccessingSecurityScopedResource()
+        defer { if access { folder.stopAccessingSecurityScopedResource() } }
+        if external { try Self.validateImportDestination(folder) }
+        else { try fm.createDirectory(at:folder,withIntermediateDirectories:true) }
         return try Self.coordinatedWrite(folder) { directory in
+            if external { try Self.validateImportDestination(directory) }
             // Another window may have published while the coordinator waited.
             if let existing = try workingFile(for:id) { return existing }
             try fm.createDirectory(at:linksDirectory,withIntermediateDirectories:true)
@@ -150,11 +203,17 @@ extension NotebookStore {
             // Resume an interrupted publication without claiming another document.
             while true {
                 let file = directory.appendingPathComponent(name + NotebookFileKind.working.suffix,isDirectory:true)
-                if !fm.fileExists(atPath:file.path) { break }
+                if !fm.fileExists(atPath:file.path) {
+                    if external, try existingBinding(at:file,preferred:id) != nil {
+                        suffix += 1; name = "\(stem) (\(suffix))"
+                        continue
+                    }
+                    break
+                }
                 if let state = try? NotebookFilePackage.read(file), state.manifest.document.id == id,
                    state.manifest.fileWriter == writer {
                     try NotebookFilePackage.verifyObjects(state,in:file)
-                    try bind(id,at:file,writer:writer,digest:state.digest,revision:state.manifest.revision)
+                    try bind(id,at:file,writer:writer,digest:state.digest,revision:state.manifest.revision,fileDocumentID:id,external:external)
                     try? fm.removeItem(at:intent)
                     return file
                 }
@@ -165,7 +224,8 @@ extension NotebookStore {
             defer { try? fm.removeItem(at:temp) }
             let state = try NotebookFilePackage.write(snapshot,at:temp,replacing:nil,writer:writer,position:position,pdf:asset,image:imageURL,audio:audioURL)
             try fm.moveItem(at:temp,to:file)
-            try bind(id,at:file,writer:writer,digest:state.digest,revision:snapshot.revision)
+            try NativePackage.syncDirectory(directory)
+            try bind(id,at:file,writer:writer,digest:state.digest,revision:snapshot.revision,fileDocumentID:id,external:external)
             try? fm.removeItem(at:intent)
             return file
         }
@@ -183,28 +243,88 @@ extension NotebookStore {
         return stem.isEmpty ? String(localized: "笔记") : stem
     }
 
+    public func externalWorkingFile(for id:UUID) throws -> URL? {
+        guard let binding = try link(id), binding.external == true else { return nil }
+        let url = try binding.url()
+        return LocalDocuments.isOutsideDocuments(url) ? url : nil
+    }
+
+    // Keep this separate from FileLink.accepts. A remote writer's digest
+    // cannot become a local checkpoint until the actual records are in SQLite.
+    private func acceptInk(_ id:UUID, binding:FileLink, file:URL, url:URL, state:NotebookFilePackage.State,
+                           publishing:Bool) throws -> Set<UUID>? {
+        guard binding.external == true, binding.fileDocumentID == id, state.manifest.document.id == id,
+              binding.digest != state.digest,
+              let current = try link(id), current.writer == binding.writer, current.digest == binding.digest,
+              current.revision == binding.revision, current.external == true,
+              let receipt = try receiveInk(id,baseline:binding.revision,local:revision(id),remote:state,
+                                           file:file,publishing:publishing) else { return nil }
+        let result = receipt.publication
+        // A provider may still need the preceding generation. Don't delete
+        // anything while reading another writer's publication.
+        let merged = result.digest != state.digest
+        let candidates = merged ? state.manifest.entries : (binding.retired ?? [])
+        let live = Set(result.manifest.entries.map(\.sha256))
+        let removed = candidates.filter { !live.contains($0.sha256) }
+        let writer = merged ? (result.manifest.fileWriter ?? binding.writer) : binding.writer
+        try bind(id,at:url,writer:writer,digest:result.digest,revision:result.manifest.revision,
+                 fileDocumentID:id,retired:removed.isEmpty ? nil : removed,external:true)
+        return receipt.changed
+    }
+
+    /// A provider notification can race an active writer. Never publish or
+    /// acknowledge pending local changes from a background read.
+    public func refreshExternalInk(_ id:UUID) throws -> Set<UUID> {
+        guard let url = try externalWorkingFile(for:id), let binding = try link(id),
+              try revision(id) == binding.revision else { return [] }
+        if let received = try reconcileCloud(id,at:url,binding:binding) {
+            return received.union(try reconcileVersions(id,at:url))
+        }
+        return try Self.readSelectedFile(url) { file in
+            let state = try NotebookFilePackage.read(file)
+            return try acceptInk(id,binding:binding,file:file,url:url,state:state,publishing:false) ?? []
+        }
+    }
+
     public func saveWorkingFile(_ id: UUID) throws {
+        _ = try saveWorkingFileReceivingInk(id)
+    }
+
+    public func saveWorkingFileReceivingInk(_ id: UUID) throws -> Set<UUID> {
         guard let binding = try link(id) else { throw NoteError.invalid("工作文稿未发布") }
         let url = try binding.url()
+        if binding.external == true, !LocalDocuments.isOutsideDocuments(url),
+           !LocalDocuments.contains(url,in:LocalDocuments.home(for:root)) {
+            throw NoteError.invalid("文件提供者未允许写入文稿")
+        }
+        if let received = try reconcileCloud(id,at:url,binding:binding) { return received }
         // Don't notify Files of a replacement just for leaving a reader at
         // the already published position. A real update rechecks inside the write.
-        if try revision(id) == binding.revision, try Self.readSelectedFile(url, { file in
+        if try revision(id) == binding.revision, let changed = try Self.readSelectedFile(url, { file -> Set<UUID>? in
             let published = try NotebookFilePackage.read(file)
             guard let current = try link(id), current.digest == binding.digest,
-                  current.revision == (try revision(id)), published.digest == current.digest else { return false }
-            let position = try positionInUnchangedPackage(id,published:published)
-            guard position == published.manifest.readingPosition else { return false }
+                  current.revision == (try revision(id)) else { return nil }
+            if published.digest != current.digest {
+                return try acceptInk(id,binding:current,file:file,url:url,state:published,publishing:false)
+            }
+            guard current.accepts(published,localID:id,localRevision:current.revision) else { return nil }
+            // Scrolling on one device should not create a cloud version that
+            // can compete with the other device's edits.
+            if current.external != true {
+                guard try positionInUnchangedPackage(id,published:published) == published.manifest.readingPosition else { return nil }
+            }
             try NotebookFilePackage.verifyObjects(published,in:file)
-            return true
-        }) { return }
-        try Self.coordinatedWrite(url) { file in
+            return []
+        }) { return changed }
+        return try Self.coordinatedWrite(url) { file in
             guard let link = try self.link(id), link.writer == binding.writer,
                   try link.url().standardizedFileURL.resolvingSymlinksInPath().path == file.standardizedFileURL.resolvingSymlinksInPath().path else {
                 throw NoteError.invalid("工作文稿未发布")
             }
             let old = try NotebookFilePackage.read(file)
             let localRevision = try revision(id)
-            guard link.accepts(old,localRevision:localRevision) else {
+            guard link.accepts(old,localID:id,localRevision:localRevision) else {
+                if let changed = try acceptInk(id,binding:link,file:file,url:url,state:old,publishing:true) { return changed }
                 throw NoteError.invalid("文件中的版本已改变，本机编辑仍保留。请从「文件」重开以查看外部版本。")
             }
             let state: NotebookFilePackage.State
@@ -223,7 +343,9 @@ extension NotebookStore {
                 if old.manifest.document.id == id, let result = try updateWrittenPages(id,in:file,old:old,writer:link.writer,position:position) {
                     state = result
                 } else {
-                    state = try NotebookFilePackage.write(snapshot(id),at:file,replacing:old,writer:link.writer,position:position,pdf:asset,image:imageURL,audio:audioURL)
+                    let snapshot = try snapshot(id)
+                    let clock = try clockForFullSave(snapshot,from:old,link:link)
+                    state = try NotebookFilePackage.write(snapshot,at:file,replacing:old,writer:link.writer,position:position,pdf:asset,image:imageURL,audio:audioURL,inkClock:clock)
                 }
             }
             if state.digest != link.digest || localRevision != link.revision {
@@ -244,10 +366,11 @@ extension NotebookStore {
                         }
                     }
                 }
-                try bind(id,at:file,writer:link.writer,digest:state.digest,revision:localRevision == link.revision ? localRevision : state.manifest.revision,
-                         fileRevision:state.manifest.revision,retired:pending)
+                try bind(id,at:url,writer:link.writer,digest:state.digest,revision:localRevision == link.revision ? localRevision : state.manifest.revision,
+                         fileDocumentID:state.manifest.document.id,fileRevision:state.manifest.revision,retired:pending,external:link.external == true,inkClock:state.manifest.inkClock)
                 NotebookFilePackage.retire(expired,after:state,in:file)
             }
+            return []
         }
     }
 
@@ -299,37 +422,59 @@ extension NotebookStore {
 
     /// Resolve by file location, not embedded UUID: a Files duplicate initially
     /// has identical bytes but must receive independent editable identities.
-    public nonisolated func openWorkingFile(_ url: URL, preservingConflictsIn folder: URL? = nil,
+    public nonisolated func openWorkingFile(_ url: URL, preservingConflictsIn folder: URL? = nil, external:Bool = false,
                                            inspectPDF: @escaping @Sendable (URL)throws->[NotePage]) async throws -> Notebook {
-        try await DocumentOpenQueue.shared.open(library:root,file:url) { try await self.readWorkingFile(url,recoveryFolder:folder,inspectPDF:inspectPDF) }
-    }
-
-    nonisolated func openImportedPackage(_ url:URL, destination:URL,
-                                        inspectPDF:@escaping @Sendable (URL)throws->[NotePage]) async throws -> Notebook {
-        try Task.checkCancellation()
-        return try await DocumentOpenQueue.shared.open(library:root,file:url,ownedImport:true) {
-            try await self.readWorkingFile(url,recoveryFolder:destination,inspectPDF:inspectPDF)
+        try await DocumentOpenQueue.shared.open(library:root,file:url) {
+            try await self.readWorkingFile(url,recoveryFolder:folder,external:external,inspectPDF:inspectPDF)
         }
     }
 
-    private func readWorkingFile(_ url: URL, recoveryFolder: URL?, inspectPDF: @escaping @Sendable (URL)throws->[NotePage]) async throws -> Notebook {
+    nonisolated func openImportedPackage(_ url:URL, destination:URL, external:Bool = false,
+                                        inspectPDF:@escaping @Sendable (URL)throws->[NotePage]) async throws -> Notebook {
+        try Task.checkCancellation()
+        return try await DocumentOpenQueue.shared.open(library:root,file:url,ownedImport:true) {
+            try await self.readWorkingFile(url,recoveryFolder:destination,external:external,importedCopy:true,inspectPDF:inspectPDF)
+        }
+    }
+
+    private func readWorkingFile(_ url: URL, recoveryFolder: URL?, external:Bool, importedCopy:Bool = false,
+                                 inspectPDF: @escaping @Sendable (URL)throws->[NotePage]) async throws -> Notebook {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
+        // A bookmark can follow a Files move back into the local library.
+        let inHome = !external && recoveryFolder.map { LocalDocuments.contains(url,in:$0) } == true
+        if !importedCopy, !inHome, Self.cloudPath(url) != nil,
+           let (id,binding) = try existingBinding(at:url,preferred:UUID()),
+           try reconcileCloud(id,at:url,binding:binding,opening:true) != nil {
+            return try adoptFileName(id,at:url)
+        }
         // Another scene can publish a new anchor without changing the document
         // revision. Read the manifest, local binding and objects under one grant.
         let (state,old,acceptedRevision) = try Self.readSelectedFile(url) { file -> (NotebookFilePackage.State,(UUID,FileLink)?,Int?) in
             let state = try NotebookFilePackage.read(file)
             let preferred = state.manifest.document.id
             let location = try existingBinding(at:url,preferred:preferred)
+            // A second window may have claimed this name after it was chosen.
+            if importedCopy, location != nil { throw NoteError.invalid("文稿在打开期间改变，请重新打开") }
             // A provider can implement a move as copy + delete, invalidating the
             // bookmark. Compare the original digest BEFORE trusting the new path.
             var old = location
-            if old == nil, let previous = try self.link(preferred),
+            // Never infer a move from a provider outage or an explicit copy:
+            // a different file can still carry the same embedded UUID/digest.
+            if old == nil, !importedCopy, !external, let previous = try self.link(preferred), previous.external != true,
                let path = (try? previous.url().path) ?? previous.path,
                !FileManager.default.fileExists(atPath:path) || path == url.standardizedFileURL.resolvingSymlinksInPath().path {
                 old = (preferred,previous)
             }
-            guard let (id,link) = old, let local = try? revision(id), link.accepts(state,localRevision:local) else {
+            guard let (id,link) = old, let local = try? revision(id) else {
+                return (state,old,nil)
+            }
+            if !link.accepts(state,localID:id,localRevision:local) {
+                if !inHome, local == link.revision,
+                   try acceptInk(id,binding:link,file:file,url:url,state:state,publishing:false) != nil,
+                   let received = try self.link(id) {
+                    return (state,(id,received),received.revision)
+                }
                 return (state,old,nil)
             }
             try NotebookFilePackage.verifyObjects(state,in:file)
@@ -337,8 +482,10 @@ extension NotebookStore {
             guard try NotebookFilePackage.verifiedDigest(file) == state.digest else {
                 throw NoteError.invalid("文稿在打开期间改变，请重新打开")
             }
-            if location == nil {
-                try bind(id,at:url,writer:link.writer,digest:link.digest,revision:link.revision,fileRevision:link.fileRevision,retired:link.retired)
+            if location == nil || link.fileDocumentID == nil || external || link.external == true {
+                try bind(id,at:url,writer:link.writer,digest:link.digest,revision:link.revision,
+                         fileDocumentID:link.fileDocumentID ?? preferred,fileRevision:link.fileRevision,retired:link.retired,
+                         external:external || (!inHome && link.external == true),inkClock:link.inkClock ?? state.manifest.inkClock)
             }
             return (state,old,local)
         }
@@ -347,16 +494,35 @@ extension NotebookStore {
             if local != link.revision || state.digest != link.digest { try saveWorkingFile(id) }
             return try adoptFileName(id,at:url)
         }
-        if old == nil, let recovered = try recoverFileLink(at:url,state:state) { return recovered }
+        if let (id,binding) = old, binding.external == true, !inHome, try revision(id) != binding.revision {
+            let received = try Self.coordinatedWrite(url) { file in
+                guard try NotebookFilePackage.verifiedDigest(file) == state.digest else {
+                    throw NoteError.invalid("文稿在打开期间改变，请重新打开")
+                }
+                return try acceptInk(id,binding:binding,file:file,url:url,state:state,publishing:true)
+            }
+            if received != nil { return try adoptFileName(id,at:url) }
+        }
+        if old == nil, !importedCopy, let recovered = try recoverFileLink(at:url,state:state,external:external) { return recovered }
+        // Local publication does not prove that the provider received it.
+        // Two offline writers can both have published revision N. Check for
+        // actual local work before importing a fork under a different ID.
+        var preservePublishedBranch = false
+        if let (id,binding) = old, binding.external == true {
+            preservePublishedBranch = try binding.fileDocumentID == state.manifest.document.id &&
+                !db.query("SELECT 1 FROM operations WHERE doc=? LIMIT 1",[.text(id.uuidString)],read:{ _ in true }).isEmpty
+            if recoveryFolder == nil, try revision(id) != binding.revision || preservePublishedBranch {
+                // A single-file grant does not authorize a sibling recovery folder.
+                throw NoteError.invalid("文件中的版本已改变，本机编辑仍保留。请从「文件」重开以查看外部版本。")
+            }
+        }
         let imported = try await importNative(url,copyIfPresent:true,inspectPDF:inspectPDF)
         // Preserve the old local working copy (including its history) if a
         // provider delivered different content. Never publish it over the new file.
         let installed = try Self.readSelectedFile(url,NotebookFilePackage.read)
         guard installed.digest == state.digest else { throw NoteError.invalid("文稿在打开期间改变，请重新打开") }
         if let (id,link) = old, id != imported.id {
-            if try revision(id) != link.revision {
-                // Publish the dirty local branch before handing the external
-                // file to its incoming version. Keep both notebook histories.
+            if try revision(id) != link.revision || preservePublishedBranch {
                 let folder = (recoveryFolder ?? url.deletingLastPathComponent()).appendingPathComponent(String(localized:"冲突副本"),isDirectory:true)
                 try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
                 let copy = folder.appendingPathComponent(Self.documentFilename(try notebook(id).title)+"-"+UUID().uuidString + NotebookFileKind.working.suffix,isDirectory:true)
@@ -365,10 +531,12 @@ extension NotebookStore {
                 let saved = try NotebookFilePackage.write(snapshot(id),at:temp,replacing:nil,writer:link.writer,
                                                           position:readingPosition(for:id),pdf:asset,image:imageURL,audio:audioURL)
                 try FileManager.default.moveItem(at:temp,to:copy)
-                try bind(id,at:copy,writer:link.writer,digest:saved.digest,revision:saved.manifest.revision)
-            } else { try FileManager.default.removeItem(at:linkURL(id)) }
+                try NativePackage.syncDirectory(folder)
+                try bind(id,at:copy,writer:link.writer,digest:saved.digest,revision:saved.manifest.revision,fileDocumentID:id)
+            } else { try unbind(id) }
         }
-        try bind(imported.id,at:url,writer:UUID(),digest:state.digest,revision:state.manifest.revision)
+        try bind(imported.id,at:url,writer:UUID(),digest:state.digest,revision:state.manifest.revision,
+                 fileDocumentID:state.manifest.document.id,external:external || (!inHome && old?.1.external == true),inkClock:state.manifest.inkClock)
         if let anchor = state.manifest.readingPosition, anchor.isValid,
            let index = state.manifest.document.pages.firstIndex(where:{ $0.id == anchor.pageID }) {
             let restored = ReadingPosition(pageID:imported.pages[index].id,point:anchor.point,alignment:anchor.alignment,zoom:anchor.zoom)
@@ -380,7 +548,7 @@ extension NotebookStore {
     /// Losing only the file-link index must not manufacture a second copy of
     /// every existing notebook or discard its undo history. Reattach only if
     /// every independently validated file record matches the local checkpoint.
-    private func recoverFileLink(at url: URL, state: NotebookFilePackage.State) throws -> Notebook? {
+    private func recoverFileLink(at url: URL, state: NotebookFilePackage.State, external:Bool) throws -> Notebook? {
         let manifest = state.manifest, id = manifest.document.id
         guard try link(id) == nil, let local = try? snapshot(id), local.document == manifest.document,
               local.revision == manifest.revision, local.audio == manifest.audio ?? [],
@@ -399,7 +567,7 @@ extension NotebookStore {
             return true
         }
         guard matches else { return nil }
-        try bind(id,at:url,writer:UUID(),digest:state.digest,revision:local.revision)
+        try bind(id,at:url,writer:UUID(),digest:state.digest,revision:local.revision,fileDocumentID:id,external:external)
         return try adoptFileName(id,at:url)
     }
 
@@ -413,7 +581,8 @@ extension NotebookStore {
             // Only the rename is already represented by the file name. Never
             // acknowledge another window's intervening, unpublished edit.
             if before == link.revision, try revision(id) == before + 1 {
-                try bind(id,at:url,writer:link.writer,digest:link.digest,revision:before+1,fileRevision:link.fileRevision ?? before,retired:link.retired)
+                try bind(id,at:url,writer:link.writer,digest:link.digest,revision:before+1,fileDocumentID:link.fileDocumentID,
+                         fileRevision:link.fileRevision ?? before,retired:link.retired,external:link.external == true)
             }
         }
         return try notebook(id)
@@ -422,7 +591,7 @@ extension NotebookStore {
     // Only a previously validated binding at the same location can qualify.
     // An unbound Files duplicate with identical bytes still needs its own ID.
     struct IndexedWorkingFile {
-        let id:UUID, revision:Int, digest:Data
+        let id:UUID, revision:Int, digest:Data, fileDocumentID:UUID
     }
 
     func indexedWorkingFiles() throws -> [URL:IndexedWorkingFile] {
@@ -436,11 +605,11 @@ extension NotebookStore {
                  String(cString:sqlite3_column_text(row,1)),Int(sqlite3_column_int64(row,2)))
             }
         for (id,title,revision) in rows {
-            guard let id, let binding = try link(id), let url = try? binding.url() else { continue }
+            guard let id, let binding = try link(id), binding.external != true, let url = try? binding.url() else { continue }
             let path = url.standardizedFileURL.resolvingSymlinksInPath()
             guard seen.insert(path).inserted else { result.removeValue(forKey:path); continue }
-            if binding.revision == revision, title == url.deletingPathExtension().lastPathComponent {
-                result[path] = IndexedWorkingFile(id:id,revision:revision,digest:binding.digest)
+            if let fileID = binding.fileDocumentID, binding.revision == revision, title == url.deletingPathExtension().lastPathComponent {
+                result[path] = IndexedWorkingFile(id:id,revision:revision,digest:binding.digest,fileDocumentID:fileID)
             }
         }
         workingPathHints = Dictionary(result.map { ($0.key.path,$0.value.id) },uniquingKeysWith:{ first,_ in first })
@@ -450,7 +619,9 @@ extension NotebookStore {
     func matchesIndexedFile(_ file:URL,entry:IndexedWorkingFile) throws -> Bool {
         try Self.readSelectedFile(file) { coordinated in
             // Another window can change the SQLite revision while the directory is scanned.
-            try revision(entry.id) == entry.revision && NotebookFilePackage.verifiedDigest(coordinated) == entry.digest
+            let state = try NotebookFilePackage.read(coordinated)
+            return try revision(entry.id) == entry.revision && state.digest == entry.digest &&
+                state.manifest.document.id == entry.fileDocumentID
         }
     }
 
@@ -460,7 +631,8 @@ extension NotebookStore {
         _ = try liveWorkingDocumentIDs()
     }
 
-    func liveWorkingDocumentIDs(checked:[UUID:URL] = [:]) throws -> Set<UUID> {
+    func liveWorkingDocumentIDs(checked:[UUID:URL] = [:], home:URL? = nil, includingExternal:Bool = false,
+                                unreadable:Set<URL> = []) throws -> Set<UUID> {
         var present = Set<UUID>()
         let fm = FileManager.default
         guard fm.fileExists(atPath:linksDirectory.path) else { return [] }
@@ -471,10 +643,15 @@ extension NotebookStore {
                 continue
             }
             guard let link = try link(id) else { continue }
-            guard let url = try? link.url(),fm.fileExists(atPath:url.path) else {
-                if try revision(id) == link.revision { try fm.removeItem(at:linkURL(id)) }
+            if home != nil && !includingExternal && link.external == true { continue }
+            guard let url = link.availableURL() else {
+                // A provider can be offline, locked or waiting for a fresh
+                // grant. Even a clean link is needed to retain undo and identity.
+                if link.external != true, try revision(id) == link.revision { try unbind(id) }
                 continue
             }
+            guard link.visible(url,in:home,includingExternal:includingExternal),
+                  !unreadable.contains(url.standardizedFileURL.resolvingSymlinksInPath()) else { continue }
             present.insert(id)
         }
         return present
@@ -483,12 +660,12 @@ extension NotebookStore {
     /// The UI uses only documents that still exist as files. The SQLite rows
     /// remain a rebuildable cache; a deleted/moved file must not appear as a
     /// ghost entry in search, tabs or recent documents.
-    public func fileCatalog(in home:URL? = nil) throws -> LibraryCatalog {
+    public func fileCatalog(in home:URL? = nil, includingExternal:Bool = false) throws -> LibraryCatalog {
         let raw = try catalog()
         let present = Set(raw.entries.compactMap { entry -> UUID? in
-            guard !entry.trashed,let url = try? workingFile(for:entry.id),
-                  FileManager.default.fileExists(atPath:url.path) else { return nil }
-            if let home, !LocalDocuments.contains(url,in:home) { return nil }
+            guard !entry.trashed, let link = try? link(entry.id),
+                  home == nil || includingExternal || link.external != true,
+                  let url = link.availableURL(), link.visible(url,in:home,includingExternal:includingExternal) else { return nil }
             return entry.id
         })
         return LibraryCatalog(folders:[],entries:raw.entries.filter { present.contains($0.id) })
@@ -503,10 +680,10 @@ extension NotebookStore {
         let links = try fm.contentsOfDirectory(atPath:linksDirectory.path)
         let prefix = folder.standardizedFileURL.resolvingSymlinksInPath().path + "/"
         for name in links {
-            guard let id = UUID(uuidString:name),let link = try link(id) else { continue }
+            guard let id = UUID(uuidString:name),let link = try link(id),link.external != true else { continue }
             let path = (try? link.url())?.standardizedFileURL.resolvingSymlinksInPath().path ?? link.path
             guard let path,path.hasPrefix(prefix),!fm.fileExists(atPath:path) else { continue }
-            if try revision(id) == link.revision { try fm.removeItem(at:linkURL(id)) }
+            if try revision(id) == link.revision { try unbind(id) }
         }
     }
 }

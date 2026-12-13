@@ -26,6 +26,8 @@ package enum NativePackage {
         package var cues: [AudioCue]? = nil
         package var fileWriter: UUID? = nil
         package var readingPosition: ReadingPosition? = nil
+        // Only working packages carry the optional per-stroke merge clocks.
+        package var inkClock: Data? = nil
 
         package func supportsColors(of page:CommittedPage) -> Bool {
             version >= NativePackage.customColorVersion || !NativePackage.hasCustomColors(page)

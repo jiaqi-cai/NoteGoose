@@ -40,7 +40,7 @@ python3 -B Tools/notegoose_extract.py Examples/Sample.ngbackup Library
 **Choose the input for editing.** Edit the JSON in a working copy of `Book` and run `python3 -B Tools/notegoose_pack.py --from-json Book Changed.ngexport`. This mode ignores the old plist files, re-encodes every page, recomputes page sizes and digests, and uses the `revision` you supplied. If you change notebook content, increment `revision` accordingly and test the result in a separate library. Importing a notebook may reassign duplicate identifiers. A higher `revision` never grants permission to overwrite a document on another device.
 
 - `--from-json` accepts UTF-8 JSON with no duplicate keys, nulls or nonfinite numbers. The current notebook model uses only dictionaries, arrays, strings, booleans, integers and real numbers. Avoid JSON editors that round large integers. If the notebook uses no media, you can omit `entries` and the tool will construct it in page order. If you supply it, page entries must follow the same order as their descriptors. Media references, byte counts and digests must remain valid. Page filenames use at least six decimal digits for the page number. A new source directory needs only the referenced files.
-- The default mode preserves bytes. For an ordinary `.ngexport` written by the app, the packer can reassemble unedited plists and original resources into a byte-for-byte copy. When converting a working package to an exchange file, it removes the package-only fields `fileWriter` and `readingPosition` and re-encodes the manifest. It leaves existing working packages, backing databases and backups untouched.
+- The default mode preserves bytes. For an ordinary `.ngexport` written by the app, the packer can reassemble unedited plists and original resources into a byte-for-byte copy. When converting a working package to an exchange file, it removes the package-only fields `fileWriter`, `readingPosition` and `inkClock` and re-encodes the manifest. It leaves existing working packages, backing databases and backups untouched.
 - The tools check the container structure, digests, ordering and selected object relationships. They never follow web links, execute SQL or decode media. They do not automatically reflow text, update brush geometry or recalculate scaling. When editing text, adjust style runs and frame height together. In the synthetic sample, you can replace the single line `NoteGoose sample` with `Open format test` and keep the original frame height.
 - Original PDFs may contain unselected pages, annotations, forms or signatures. Partial erasure, masking and cropping cannot guarantee removal of the original data from every copy. Treat recovery and external sharing as separate tasks. Consider the privacy of deleted content and earlier revisions when keeping working packages and backups.
 
@@ -102,6 +102,7 @@ The signature consists of the 16 ASCII bytes of `NOTEGOOSELIBRARY` followed by a
 | `audio?`, `cues?` | Arrays of audio clips and time cues, described in section 5. Omitted arrays default to empty. |
 | `fileWriter?` | UUID of the writer that published the working package. It identifies local writebacks. A new writer must never assume an existing writer’s identity. |
 | `readingPosition?` | Current reading anchor in a working package, `{pageID,point,alignment,zoom}`. The point uses current page coordinates, alignment gives the relative position in the viewport and zoom must be positive. Page bookmarks and the full reading database state are separate. |
+| `inkClock?` | Optional working-package merge history stored as binary plist data. See [ink synchronization](#ink-synchronization). Readers can render or export the current snapshot without it. |
 
 Each `Entry` is a dictionary `{kind,key,sha256,size}`. The size is a positive integer giving the payload length in bytes. The cumulative length must fit in UInt64. Each `(kind,key)` pair must be unique. Objects with identical payload hashes can have distinct identities.
 
@@ -210,3 +211,19 @@ The Python tools cover only a subset of the device’s checks for geometry, font
 ## Reference tools license
 
 The Python source code in `Tools/` is licensed under the [Mozilla Public License 2.0](LICENSE) (`MPL-2.0`).
+
+## Ink synchronization
+
+The optional `inkClock` field belongs to a working package. The page objects contain the complete visible ink. The extra field describes how to reconcile concurrent versions. It can be decoded with `plistlib.loads(manifest["inkClock"])`. The extractor preserves the original bytes in `manifest.plist` and omits this field from editable JSON. Exchange files omit it.
+
+The outer plist array alternates page UUIDs and their registers. Each register array alternates an original stroke UUID and a dictionary. Group partial-erase fragments under their original `fragmentOf` UUID. Each dictionary holds the following fields.
+
+| Field | Meaning |
+|---|---|
+| `position` | Original paint rank. Break ties by uppercase UUID in ascending order. |
+| `generation` | Starts at zero and increases on a change to this stroke family. |
+| `visibility` | Starts at zero. An erase advances it to an odd number and an explicit restoration advances it to the next even number. |
+| `hash` | SHA-256 bytes of the ordered family encoded as a Swift JSON array with sorted keys and unescaped slashes. An empty byte string is a deletion marker. |
+| `parent?` | Previous family hash for an edit or restoration. |
+
+A greater visibility counter wins, then a greater generation, then the lexicographically greater hash. A missing entry alone cannot erase ink. The app keeps disputed states in its version history. Independent editors should create a new exchange snapshot rather than reuse stale merge metadata. The reference implementation is in `Packages/Persistence/LiveInk.swift`.

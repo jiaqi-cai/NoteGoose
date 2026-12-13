@@ -21,3 +21,31 @@ jobs:
         run: python3 -B Tools/check_zip_concurrency.py
       - name: Run data integrity tests
         run: swift test -c release --filter DataIntegrityTests
+
+  app:
+    runs-on: xcode-27
+    timeout-minutes: 25
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build the app and thumbnail extension on Apple silicon
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          test "$(xcrun --sdk iphonesimulator --show-sdk-version)" = 27.2
+          xcrun lipo -verify_arch arm64 Vendor/GoogleInkWindow.xcframework/ios-arm64-simulator/GoogleInkWindow.framework/GoogleInkWindow
+          ipad=$(xcrun simctl list devices available --json | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]["com.apple.CoreSimulator.SimRuntime.iOS-27-2"]
+          print(next(d["udid"] for d in devices if d["name"].startswith("iPad") and d["isAvailable"]))')
+          xcodebuild -project NoteGoose.xcodeproj -scheme NoteGoose \
+            -configuration Release -destination "platform=iOS Simulator,id=$ipad,arch=arm64" \
+            -derivedDataPath .build/Simulator -jobs 3 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO clean build
+          app=.build/Simulator/Build/Products/Release-iphonesimulator/NoteGoose.app
+          xcrun lipo -verify_arch arm64 "$app/NoteGoose"
+          xcrun lipo -verify_arch arm64 "$app/PlugIns/NoteGooseThumbnail.appex/NoteGooseThumbnail"

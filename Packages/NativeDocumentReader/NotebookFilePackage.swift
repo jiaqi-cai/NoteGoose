@@ -35,7 +35,7 @@ package enum NotebookFilePackage {
         return cache
     }()
 
-    private static func verifiedRecord(_ folder:URL) throws -> (Data,Data) {
+    package static func verifiedRecord(_ folder:URL) throws -> (Data,Data) {
         let file = folder.appendingPathComponent(index)
         guard try (33...NativePackage.maxManifest+32).contains(size(file)) else { throw NativePackage.invalid }
         let record = try Data(contentsOf:file), bytes = record.dropFirst(32)

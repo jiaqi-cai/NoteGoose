@@ -14,8 +14,50 @@ extension NativePackage {
     }
 
     static func writer(_ url: URL) throws -> FileHandle {
-        guard FileManager.default.createFile(atPath:url.path,contents:nil) else { throw invalid }
-        return try FileHandle(forWritingTo:url)
+        let fd = Darwin.open(url.path,O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue:errno) ?? .EIO) }
+        return FileHandle(fileDescriptor:fd,closeOnDealloc:true)
+    }
+
+    // Directory metadata and the file's data are separate writes. Some
+    // provider filesystems do not implement fsync on directory descriptors.
+    package static func syncDirectory(_ directory:URL) throws {
+        let fd = Darwin.open(directory.path,O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue:errno) ?? .EIO) }
+        defer { _ = Darwin.close(fd) }
+        while Darwin.fsync(fd) != 0 {
+            let error = errno
+            if error == EINTR { continue }
+            if error == EINVAL || error == ENOTSUP { return }
+            throw POSIXError(POSIXErrorCode(rawValue:error) ?? .EIO)
+        }
+    }
+
+    // Stage on the destination volume, flush and close before making the name
+    // visible. Only a manifest replacement is allowed to overwrite anything.
+    static func publish(to url:URL, syncParent:Bool = true, replacing verify:(() throws -> Void)? = nil,
+                        write:(FileHandle)throws->Void) throws {
+        try Task.checkCancellation()
+        let directory = url.deletingLastPathComponent()
+        let temp = directory.appendingPathComponent("."+UUID().uuidString)
+        let out = try writer(temp)
+        var moved = false
+        defer {
+            try? out.close()
+            if !moved { _ = unlink(temp.path) }
+        }
+        try write(out)
+        try out.synchronize()
+        try out.close()
+        try Task.checkCancellation()
+        if let verify {
+            try verify()
+            guard Darwin.rename(temp.path,url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue:errno) ?? .EIO) }
+        } else {
+            try FileManager.default.moveItem(at:temp,to:url)
+        }
+        moved = true
+        if syncParent { try syncDirectory(directory) }
     }
 
     /// Read and verify one record. Supply an output to copy the verified stream as it is read.
@@ -97,23 +139,19 @@ extension NativePackage {
 
     package static func assemble(manifest:Data,entries:[Entry],files:[URL],to url:URL) throws {
         guard entries.count == files.count, !files.isEmpty, manifest.count <= maxManifest else { throw invalid }
-        let temp = url.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at:temp) }
-        let out = try writer(temp)
-        defer { try? out.close() }
-        try out.write(contentsOf:magic)
-        var length = UInt64(manifest.count).bigEndian
-        try withUnsafeBytes(of:&length) { try out.write(contentsOf:$0) }
-        try out.write(contentsOf:Data(SHA256.hash(data:manifest)))
-        try out.write(contentsOf:manifest)
-        for (entry,file) in zip(entries,files) {
-            let input = try FileHandle(forReadingFrom:file)
-            defer { try? input.close() }
-            try transfer(entry.size,from:input,to:out,hash:entry.sha256)
-            guard (try input.read(upToCount:1))?.isEmpty != false else { throw invalid }
+        try publish(to:url) { out in
+            try out.write(contentsOf:magic)
+            var length = UInt64(manifest.count).bigEndian
+            try withUnsafeBytes(of:&length) { try out.write(contentsOf:$0) }
+            try out.write(contentsOf:Data(SHA256.hash(data:manifest)))
+            try out.write(contentsOf:manifest)
+            for (entry,file) in zip(entries,files) {
+                let input = try FileHandle(forReadingFrom:file)
+                defer { try? input.close() }
+                try transfer(entry.size,from:input,to:out,hash:entry.sha256)
+                guard (try input.read(upToCount:1))?.isEmpty != false else { throw invalid }
+            }
         }
-        try out.close()
-        try FileManager.default.moveItem(at:temp,to:url)
     }
 
     package static func checkStagingSpace(_ bytes: UInt64, in directory: URL) throws {
@@ -134,10 +172,8 @@ extension NativePackage {
             for (index,entry) in manifest.entries.enumerated() {
                 try Task.checkCancellation()
                 let url = directory.appendingPathComponent(String(index))
-                let fd = Darwin.open(url.path,O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,0o600)
-                guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue:errno) ?? .EIO) }
+                let file = try writer(url)
                 created += 1
-                let file = FileHandle(fileDescriptor:fd,closeOnDealloc:true)
                 defer { try? file.close() }
                 try copy(entry,file)
                 try file.close()

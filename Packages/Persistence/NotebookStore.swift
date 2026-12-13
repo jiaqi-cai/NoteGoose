@@ -8,6 +8,8 @@ public actor NotebookStore {
     private var reader: Database?
     var workingPathHints = [String:UUID]()
     var inkPageCache: (document:UUID, page:NotePage, dataVersion:Int64)?
+    var liveFingerprints = [UUID:([Stroke],Data)]()
+    var liveFingerprintBytes = 0
     let db: Database
     private let connectionID = UUID()
 
@@ -28,6 +30,10 @@ public actor NotebookStore {
     let encoder = PropertyListEncoder()
     let decoder = PropertyListDecoder()
     public init(root: URL) throws {
+        try self.init(root:root,migrationBackup:{ try $0.backup(to:$1) })
+    }
+
+    init(root:URL, migrationBackup:(Database,URL) throws -> Void) throws {
         self.root = URL(fileURLWithPath:root.path,isDirectory:true).standardizedFileURL
         let vault = root.appendingPathComponent("assets", isDirectory: true)
         try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
@@ -44,7 +50,16 @@ public actor NotebookStore {
                 // A separate WAL reader sees the last committed snapshot while this writer excludes concurrent changes.
                 let source = try Database(root.appendingPathComponent("notes.sqlite"))
                 let backup = root.appendingPathComponent("before-v32-from-v" + String(version) + ".sqlite")
-                try source.backup(to: backup)
+                do { try migrationBackup(source,backup) }
+                catch {
+                    let failure = error as NSError
+                    let underlying = failure.userInfo[NSUnderlyingErrorKey] as? NSError
+                    guard [failure,underlying].compactMap({ $0 }).contains(where:{
+                        ($0.domain == NSCocoaErrorDomain && $0.code == CocoaError.fileWriteOutOfSpace.rawValue) ||
+                        ($0.domain == NSPOSIXErrorDomain && $0.code == Int(ENOSPC))
+                    }) else { throw error }
+                    throw NoteError.invalid("迁移前备份空间不足。原资料库已保留，请释放设备存储空间后重新打开 NoteGoose。")
+                }
             }
             switch version {
             case 0:
@@ -350,24 +365,52 @@ public actor NotebookStore {
     }
 
     public func importPDF(_ url: URL, folder: UUID? = nil, delivery:Delivery? = nil, inspect: @Sendable (URL) throws -> [NotePage]) throws -> Notebook {
-        try db.transaction {
+        var uncommittedHash: String?
+        defer {
+            if let hash = uncommittedHash {
+                // COMMIT can fail after the move. Reacquire the writer lock and
+                // check all references in case another window now uses the file.
+                // If the database is unavailable the startup sweep retries.
+                try? db.transaction {
+                    let target = asset(hash)
+                    guard try !Self.vaultResources(in:db).contains(where:{ $0.0 == .pdf && $0.1 == hash }),
+                          try Self.hash(target) == hash else { return }
+                    try FileManager.default.removeItem(at:target)
+                }
+            }
+        }
+        let imported = try db.transaction {
+            try Task.checkCancellation()
             if let prior = try delivered(delivery) { return prior }
             let temporary = root.appendingPathComponent(UUID().uuidString + ".import")
             defer { try? FileManager.default.removeItem(at: temporary) }
             try Self.readSelectedFile(url) { try FileManager.default.copyItem(at:$0,to:temporary) }
+            try Task.checkCancellation()
             let pages = try inspect(temporary)
+            try Task.checkCancellation()
             guard !pages.isEmpty else { throw NoteError.invalid("文档没有页面") }
             let hash = try Self.hash(temporary)
+            try Task.checkCancellation()
             if let delivery,delivery.hash != hash { throw NoteError.invalid("分享 PDF 原件校验失败") }
             let note = Notebook(title: delivery?.title ?? url.deletingPathExtension().lastPathComponent, sourceHash: hash, pages: pages)
             let target = asset(hash)
-            if FileManager.default.fileExists(atPath: target.path) {
+            let exists = FileManager.default.fileExists(atPath: target.path)
+            if exists {
                 guard try Self.hash(target) == hash else { throw NoteError.invalid("资源校验失败") }
-            } else { try FileManager.default.moveItem(at: temporary, to: target) }
+            }
             try insert(note, folder: folder)
             try recordDelivery(delivery,for:note)
+            // Until this point rollback only has to discard SQLite changes and
+            // our private copy. Never remove a vault file shared with another note.
+            try Task.checkCancellation()
+            if !exists {
+                try FileManager.default.moveItem(at: temporary, to: target)
+                uncommittedHash = hash
+            }
             return note
         }
+        uncommittedHash = nil
+        return imported
     }
     func insert(_ note: Notebook, folder: UUID?) throws {
         try db.run("INSERT INTO docs(id,metadata,hash) VALUES(?,?,?)",

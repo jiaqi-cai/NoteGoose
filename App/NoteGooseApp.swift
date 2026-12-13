@@ -170,7 +170,7 @@ struct NotebookHome: View {
             browserHost.connect(to:window,library:library)
         }
             .allowsHitTesting(false).accessibilityHidden(true))
-        .onOpenURL { url in library.receiveFiles([url]) }
+        .onOpenURL { url in library.openFiles([url]) }
         .alert("NoteGoose", isPresented: Binding(get: { library.message != nil }, set: { if !$0 { library.message = nil } })) {
             Button("好") { library.message = nil }
         } message: { Text(library.message ?? "") }
@@ -182,7 +182,7 @@ struct NotebookHome: View {
             Text(String(localized: "批注已保存在本机。从系统「文件」分享时，收到的可能是较早版本。\n")+(library.fileExitError ?? ""))
         }
         .sheet(item:Binding(get:{ library.passwordRequest },set:{ if $0 == nil { library.finishPassword(accepted:false) } })) { request in
-            PDFPasswordPanel(request:request) { library.finishPassword(accepted:$0) }.interactiveDismissDisabled()
+            PDFPasswordPanel(request:request, session:library.passwordSession) { library.finishPassword(accepted:$0,id:request.id) }.interactiveDismissDisabled()
         }
         .sheet(item: $library.share) { item in Activity(urls:item.urls,temporaryDirectory:item.temporaryDirectory) }
     }
@@ -208,6 +208,7 @@ struct NotebookHome: View {
 
 private struct PDFPasswordPanel: View {
     let request: PDFPasswordRequest
+    let session: PDFPasswordSession
     let finish: (Bool)->Void
     @State private var password = ""
     @State private var wrong = false
@@ -230,7 +231,7 @@ private struct PDFPasswordPanel: View {
         checking = true
         let candidate = password
         Task {
-            let accepted = await Task.detached { request.submit(candidate) }.value
+            let accepted = await Task.detached { request.submit(candidate,in:session) }.value
             password = ""
             checking = false
             if accepted { finish(true) } else { wrong = true }
@@ -272,7 +273,7 @@ final class ViewportHandle: ObservableObject {
         if refs != selection { selection = refs }
     }
 
-    func capture(inverted:Bool = false) throws -> URL {
+    func capture(inverted:Bool = false) throws -> LibraryModel.ShareItem {
         guard let view, let window = view.view.window else { throw NoteError.invalid(String(localized: "页面还未显示")) }
         let format = UIGraphicsImageRendererFormat()
         format.scale = window.screen.scale
@@ -285,9 +286,7 @@ final class ViewportHandle: ObservableObject {
                 context.cgContext.fill(bounds)
             }
         }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("NoteGoose-" + UUID().uuidString + ".png")
-        try png.write(to: url, options: .atomic)
-        return url
+        return try LibraryModel.ShareItem.screenshot(png)
     }
 }
 

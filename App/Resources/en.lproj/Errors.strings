@@ -354,3 +354,6 @@
 "页面标识损坏" = "Damaged page ID.";
 "资料库数据库缺失或为空，已保留原件和录音。请从备份恢复。" = "The library database is missing or empty. Originals and recordings have been preserved. Restore from a backup.";
 "自定义颜色需要 v12 记录" = "Custom colors require a version 12 ink recording.";
+"迁移前备份空间不足。原资料库已保留，请释放设备存储空间后重新打开 NoteGoose。" = "There is not enough space for a pre-migration backup. Your original library is unchanged. Free up storage on this device and reopen NoteGoose.";
+"请另选目标文件夹，不能导入到原文件夹或其子文件夹" = "Choose a destination outside the folder you are importing.";
+"目标文件夹不可写或已更改，请重新选择" = "The destination folder has changed or is not writable. Choose it again.";

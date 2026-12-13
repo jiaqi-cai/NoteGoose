@@ -99,14 +99,14 @@ class UniqueDict(dict):
         super().__setitem__(key, value)
 
 
-def plist(raw):
+def plist(raw, *, working_manifest=False):
     check(raw.startswith(b"bplist00") and len(raw) >= 40, "Expected a binary property list")
     try:
         value = plistlib.loads(raw, fmt=plistlib.FMT_BINARY, dict_type=UniqueDict)
     except (plistlib.InvalidFileException, OverflowError, IndexError, RecursionError) as exc:
         raise ValueError("Unreadable binary property list") from exc
     # Count the expanded tree, including repeated references. Native records contain
-    # no arbitrary objects, byte arrays or dates. Never follow cyclic references.
+    # no arbitrary objects or dates. Only a working header can carry inkClock bytes.
     budget = max(4096, 32 * len(raw))
 
     def visit(item, depth):
@@ -116,6 +116,9 @@ def plist(raw):
         if isinstance(item, dict):
             for k, v in item.items():
                 visit(k, depth + 1)
+                if working_manifest and depth == 0 and k == "inkClock":
+                    check(type(v) is bytes and len(v) <= 8 * BLOCK, "Invalid ink clock")
+                    continue
                 visit(v, depth + 1)
         elif isinstance(item, list):
             for child in item:
@@ -313,14 +316,20 @@ def unpack(source, stage, stream):
         backup, raw = False, package_header(source)
     else:
         backup, raw = stream_header(stream)
-    header = plist(raw)
+    header = plist(raw, working_manifest=stream is None)
     items, total = records(header, backup)
     if stream is not None:
         check(os.fstat(stream.fileno()).st_size - stream.tell() == total, "Incorrect payload size")
     check(shutil.disk_usage(stage).free >= total, "Insufficient space even before JSON output")
     stem = "archive" if backup else "manifest"
     (stage / (stem + ".plist")).write_bytes(raw)
-    write_json(stage / (stem + ".json"), header)
+    # Cloud convergence metadata is an embedded binary plist. Preserve the
+    # original manifest bytes, but never give a JSON edit a live writer clock.
+    view = header
+    if not backup and "inkClock" in header:
+        check(type(header["inkClock"]) is bytes, "Invalid ink clock")
+        view = {key: value for key, value in header.items() if key != "inkClock"}
+    write_json(stage / (stem + ".json"), view)
     for entry, name, sha in items:
         path = stage / name
         path.parent.mkdir(exist_ok=True)

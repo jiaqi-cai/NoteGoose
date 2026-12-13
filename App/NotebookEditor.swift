@@ -1574,7 +1574,7 @@ struct NotebookEditor: View {
         case .png(let ids): Task { await library.export(.png,pages:ids) }
         case .ink: Task { await library.export(.ink) }
         case .screenshot:
-            do { library.share = LibraryModel.ShareItem(url:try viewport.capture(inverted:darkPaper)) }
+            do { library.share = try viewport.capture(inverted:darkPaper) }
             catch { library.message = error.localizedDescription }
         }
     }

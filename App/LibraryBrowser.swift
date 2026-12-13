@@ -153,7 +153,7 @@ struct WorkspaceNotebookPicker:View {
                 Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
                 TextField("笔记或文件夹名称",text:$query).textInputAutocapitalization(.never)
                     .autocorrectionDisabled().submitLabel(.search).accessibilityIdentifier("tab-notebook-search")
-                EditorIcon(title:String(localized: "新建笔记"),symbol:"square.and.pencil") {
+                EditorIcon(title:String(localized: "在本机新建笔记"),symbol:"square.and.pencil") {
                     close()
                     Task { await library.add(nil) }
                 }
@@ -579,7 +579,7 @@ private struct LibraryDataView: View {
                 } label: {
                     Label("从备份恢复为独立资料库",systemImage:"arrow.counterclockwise")
                 }.disabled(library.working)
-                Text("备份包含可恢复的笔记历史、原件和附件；恢复库与原资料库分离，只用于灾难恢复。")
+                Text("备份包含当前资料库中打开过的笔记，包括外部笔记在本机保存的版本。恢复时会创建独立资料库。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if !library.restoredLibraries.isEmpty {
@@ -677,9 +677,9 @@ final class NotebookBrowserHost: NSObject, ObservableObject, @preconcurrency UID
     private var inbox:Task<Void,Never>?
     deinit { inbox?.cancel() }
     private var templates = [URL:URL]()
-    private var didReveal = false
     private var revealRequested = false
     private var importKind: ImportKind?
+    private weak var progressSheet:UIAlertController?
 
     private enum ImportKind {
         case files(URL?)
@@ -691,6 +691,7 @@ final class NotebookBrowserHost: NSObject, ObservableObject, @preconcurrency UID
     func connect(to window:UIWindow,library:LibraryModel) {
         guard self.window !== window || self.library !== library else { return }
         self.window = window; self.library = library
+        library.presentingScene = window.windowScene
         refreshOnActivation = false
         subscriptions.removeAll()
         func watch<P:Publisher>(_ values:P) where P.Failure == Never {
@@ -707,6 +708,11 @@ final class NotebookBrowserHost: NSObject, ObservableObject, @preconcurrency UID
             center.publisher(for:UIScene.didEnterBackgroundNotification,object:scene).sink { [weak self] _ in
                 self?.refreshOnActivation = true
                 self?.inbox?.cancel(); self?.inbox = nil
+                self?.library?.suspendInbox()
+            }.store(in:&subscriptions)
+            center.publisher(for:UIScene.didDisconnectNotification,object:scene).sink { [weak self] _ in
+                self?.inbox?.cancel(); self?.inbox = nil
+                self?.library?.disconnectWindow()
             }.store(in:&subscriptions)
             if scene.activationState == .foregroundActive { activate() }
         }
@@ -761,17 +767,11 @@ final class NotebookBrowserHost: NSObject, ObservableObject, @preconcurrency UID
             browser = files
             window.rootViewController = files
         }
-        let visibleFolder = library.filesDirectory
-        if folder != visibleFolder {
-            folder = visibleFolder
-            didReveal = false
-        }
-        // Start the native folder lookup while restoring the scene. Do not wait
-        // for its completion to present a ready document.
-        if !didReveal, folder != nil, files.canPresentWorkspace,
-           files.presentedViewController == nil, files.viewIfLoaded?.window === window {
-            revealHome(in:files)
-        }
+        // Files owns the current location and Favorites. Only jump to the
+        // local library on an explicit Home action or library switch.
+        let switchedLibrary = folder != nil && folder != library.filesDirectory
+        folder = library.filesDirectory
+        if switchedLibrary { revealHome(in:files) }
         let needsWorkspace = library.active != nil || library.recovery != nil ||
             library.message != nil || library.passwordRequest != nil
         guard let workspace = files.workspaceController else { return }
@@ -780,12 +780,10 @@ final class NotebookBrowserHost: NSObject, ObservableObject, @preconcurrency UID
             if files.presentedViewController != nil {
                 changePresentation { files.dismiss(animated:false,completion:$0) }
             } else if files.canPresentWorkspace, files.viewIfLoaded?.window === window {
-                // A cold browser competes with the first readable page. Keep the
-                // native grid mounted only once its directory has been delivered.
-                workspace.modalPresentationStyle = didReveal ? .overFullScreen : .fullScreen
+                workspace.modalPresentationStyle = .overFullScreen
                 // Over-full-screen presentation otherwise leaves status bar ownership with Files.
                 workspace.modalPresentationCapturesStatusBarAppearance = true
-                workspace.view.accessibilityViewIsModal = didReveal
+                workspace.view.accessibilityViewIsModal = true
                 changePresentation { files.present(workspace,animated:false,completion:$0) }
             }
         } else if files.presentedViewController === workspace {
@@ -811,7 +809,7 @@ final class NotebookBrowserHost: NSObject, ObservableObject, @preconcurrency UID
         browser.localizedCreateDocumentActionTitle = String(localized: "新建笔记")
         let home = UIBarButtonItem(image:UIImage(systemName:"house"),primaryAction:UIAction { [weak self,weak browser] _ in
             guard let self,let browser else { return }
-            self.revealHome(in:browser,manual:true)
+            self.revealHome(in:browser)
         })
         home.accessibilityLabel = String(localized: "主页")
         home.accessibilityIdentifier = "library-home"
@@ -835,6 +833,11 @@ final class NotebookBrowserHost: NSObject, ObservableObject, @preconcurrency UID
                                          target:self,action:#selector(showImportOptions(_:)))
         importItem.accessibilityIdentifier = "library-import"
         importItem.accessibilityLabel = String(localized: "导入文件或文件夹")
+        library?.$importProgress.sink { [weak self] progress in
+            guard let sheet = self?.progressSheet else { return }
+            if let progress { sheet.title = Self.progressTitle(progress) }
+            else { sheet.dismiss(animated:true) }
+        }.store(in:&subscriptions)
         library?.$importProgress.map { $0 != nil }.removeDuplicates().sink { [weak importItem] busy in
             importItem?.image = UIImage(systemName:busy ? "arrow.down.circle.dotted" : "square.and.arrow.down")
             importItem?.accessibilityValue = busy ? String(localized: "正在导入") : nil
@@ -845,8 +848,8 @@ final class NotebookBrowserHost: NSObject, ObservableObject, @preconcurrency UID
         return browser
     }
 
-    private func revealHome(in browser:UIDocumentBrowserViewController,manual:Bool = false) {
-        guard (manual || !didReveal), !revealRequested, let folder else { return }
+    private func revealHome(in browser:UIDocumentBrowserViewController) {
+        guard !revealRequested, let folder else { return }
         revealRequested = true
         let marker = folder.appendingPathComponent(".NoteGooseBrowse",isDirectory:true)
         try? FileManager.default.createDirectory(at:marker,withIntermediateDirectories:true)
@@ -858,16 +861,7 @@ final class NotebookBrowserHost: NSObject, ObservableObject, @preconcurrency UID
             guard let self else { return }
             self.revealRequested = false
             guard self.folder == folder else { self.scheduleRoute(); return }
-            if let error {
-                self.didReveal = false
-                // Files can still be registering a newly installed container.
-                // An automatic lookup is best effort. Surface manual errors only.
-                if manual {
-                    self.library?.message = error.localizedDescription
-                }
-            } else {
-                self.didReveal = true
-            }
+            if let error { self.library?.message = error.localizedDescription }
         }
     }
 
@@ -879,72 +873,32 @@ final class NotebookBrowserHost: NSObject, ObservableObject, @preconcurrency UID
         browser.present(controller,animated:true)
     }
 
-    /// Use the system popover as the only surface. Its rows stay separate
-    /// from the Files toolbar because the browser forwards taps, not menus.
-    private struct ImportOptions: View {
-        @ObservedObject var library:LibraryModel
-        let choose:(ImportKind?) -> Void
-        @ScaledMetric private var width:CGFloat = 294
-
-        private func option(_ title:LocalizedStringKey,_ symbol:String,_ kind:ImportKind) -> some View {
-            Button { choose(kind) } label: {
-                HStack(spacing:12) {
-                    Image(systemName:symbol).frame(width:24).accessibilityHidden(true)
-                    Text(title).multilineTextAlignment(.leading).fixedSize(horizontal:false,vertical:true)
-                    Spacer(minLength:0)
-                }
-                .padding(.horizontal,16).padding(.vertical,6)
-                .frame(minHeight:46).contentShape(Rectangle())
-            }
-        }
-
-        var body:some View {
-            ViewThatFits(in:.vertical) {
-                rows.fixedSize(horizontal:false,vertical:true)
-                ScrollView { rows }
-            }
-            .frame(idealWidth:min(width,440))
-            .buttonStyle(.plain)
-        }
-
-        private var rows:some View {
-            VStack(spacing:0) {
-                if let progress = library.importProgress {
-                    ProgressView(value:progress.fraction) {
-                        Text(String(localized:"正在导入（\(progress.completed) / \(progress.total)）"))
-                    }.font(.subheadline).padding(.horizontal,16).padding(.top,8)
-                    Button(role:.destructive) { choose(nil) } label: {
-                        Label("取消当前导入",systemImage:"xmark.circle")
-                            .foregroundStyle(.red).padding(.horizontal,16)
-                            .frame(maxWidth:.infinity,minHeight:46,alignment:.leading).contentShape(Rectangle())
-                    }
-                    Divider()
-                }
-                option("导入文件…","doc.badge.plus",.files(nil))
-                option("导入文件夹…","folder.badge.plus",.folder(nil))
-                Divider().padding(.horizontal,12)
-                option("导入文件到文件夹…","doc",.destinationFiles)
-                option("导入文件夹到…","folder",.destinationFolder)
-            }
-            .padding(.vertical,6)
-        }
+    private static func progressTitle(_ progress:DocumentImportProgress) -> String {
+        String(localized:"正在导入（\(progress.completed) / \(progress.total)）")
     }
 
     @objc private func showImportOptions(_ sender:UIBarButtonItem) {
         guard let browser, browser.presentedViewController == nil, let library else { return }
-        let options = ImportOptions(library:library) { [weak self, weak browser] kind in
-            guard let browser, browser.presentedViewController?.isBeingDismissed == false else { return }
-            if kind == nil { self?.library?.cancelDocumentImport() }
-            browser.dismiss(animated:true) { [weak self] in
-                if let kind { self?.presentImport(kind) }
-            }
-        }
-        let sheet = UIHostingController(rootView:options)
-        sheet.modalPresentationStyle = .popover
-        sheet.sizingOptions = .preferredContentSize
-        sheet.view.backgroundColor = .clear
+        let sheet = UIAlertController(title:nil,message:nil,preferredStyle:.actionSheet)
         sheet.popoverPresentationController?.sourceItem = sender
-        sheet.popoverPresentationController?.adaptiveSheetPresentationController.detents = [.medium(), .large()]
+        if let progress = library.importProgress {
+            progressSheet = sheet
+            sheet.title = Self.progressTitle(progress)
+            sheet.addAction(UIAlertAction(title:String(localized:"取消当前导入"),style:.destructive) { [weak library] _ in
+                library?.cancelDocumentImport()
+            })
+            sheet.addAction(UIAlertAction(title:String(localized:"关闭"),style:.cancel))
+        } else {
+            sheet.title = String(localized:"导入副本")
+            func option(_ title:String,_ kind:ImportKind) {
+                sheet.addAction(UIAlertAction(title:title,style:.default) { [weak self] _ in self?.presentImport(kind) })
+            }
+            option(String(localized:"导入文件…"),.files(nil))
+            option(String(localized:"导入文件夹…"),.folder(nil))
+            option(String(localized:"导入文件到文件夹…"),.destinationFiles)
+            option(String(localized:"导入文件夹到…"),.destinationFolder)
+            sheet.addAction(UIAlertAction(title:String(localized:"取消"),style:.cancel))
+        }
         browser.present(sheet,animated:true)
     }
 
@@ -955,25 +909,15 @@ final class NotebookBrowserHost: NSObject, ObservableObject, @preconcurrency UID
             return
         }
         importKind = kind
-        var types:[UTType] = [.folder]
-        var multiple = false
-        var initial = folder
-        switch kind {
-        case .files(let destination):
+        let types:[UTType]
+        if case .files = kind {
             types = [.pdf,.png,.jpeg,.zip,
                      UTType(exportedAs:"app.notegoose.working-document",conformingTo:.package),
                      UTType(exportedAs:"app.notegoose.document",conformingTo:.data)]
-            multiple = true
-            initial = destination ?? initial
-        case .folder(let destination):
-            initial = destination ?? initial
-        case .destinationFiles,.destinationFolder:
-            break
-        }
+        } else { types = [.folder] }
         let picker = UIDocumentPickerViewController(forOpeningContentTypes:types,asCopy:false)
-        picker.allowsMultipleSelection = multiple
+        if case .files = kind { picker.allowsMultipleSelection = true }
         picker.delegate = self
-        picker.directoryURL = initial
         browser.present(picker,animated:true)
     }
 
@@ -989,7 +933,7 @@ final class NotebookBrowserHost: NSObject, ObservableObject, @preconcurrency UID
         case .files(let destination),.folder(let destination):
             library?.receiveImportedFiles(urls,destination:destination)
         case nil:
-            library?.receiveImportedFiles(urls,destination:nil)
+            return
         }
     }
 

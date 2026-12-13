@@ -78,15 +78,22 @@ extension NotebookFilePackage {
             try Task.checkCancellation()
             try copy(entry,from:input.appendingPathComponent(entry.sha256),to:output.appendingPathComponent(entry.sha256))
         }
-        try fm.copyItem(at:record,to:staging.appendingPathComponent(index))
+        try NativePackage.syncDirectory(output)
+        let (contents,digest) = try verifiedRecord(source)
+        guard digest == state.digest else { throw NativePackage.invalid }
+        try NativePackage.publish(to:staging.appendingPathComponent(index)) { out in
+            try out.write(contentsOf:digest)
+            try out.write(contentsOf:contents)
+        }
         guard try verifiedDigest(staging) == state.digest else { throw NativePackage.invalid }
     }
 
     private static func copy(_ entry: NativePackage.Entry, from source: URL, to destination: URL) throws {
-        let out = try NativePackage.writer(destination)
-        defer { try? out.close() }
-        try copy(entry,from:source,to:out)
-        try out.close()
+        // Flush the object directory once per publication after installing all
+        // the individually synchronized immutable objects.
+        try NativePackage.publish(to:destination,syncParent:false) { out in
+            try copy(entry,from:source,to:out)
+        }
     }
 
     private static func copy(_ entry: NativePackage.Entry, from source: URL, to output: FileHandle) throws {
@@ -113,22 +120,36 @@ extension NotebookFilePackage {
         let bytes = try encoder.encode(manifest)
         guard !bytes.isEmpty, bytes.count <= NativePackage.maxManifest else { throw NativePackage.invalid }
         let digest = Data(SHA256.hash(data:bytes))
-        if let previous, try verifiedDigest(folder) != previous.digest {
-            throw NoteError.invalid("文件中的版本已改变，本机编辑仍保留。请从「文件」重开以查看外部版本。")
+        try NativePackage.syncDirectory(objects(folder))
+        // Validate as late as possible, after writing and flushing the new
+        // manifest, while the caller still holds the file coordinator grant.
+        let verify: (() throws -> Void)? = previous.map { expected in
+            {
+                guard try verifiedDigest(folder) == expected.digest else {
+                    throw NoteError.invalid("文件中的版本已改变，本机编辑仍保留。请从「文件」重开以查看外部版本。")
+                }
+            }
         }
-        try (digest+bytes).write(to:folder.appendingPathComponent(index),options:.atomic)
+        try NativePackage.publish(to:folder.appendingPathComponent(index),replacing:verify) { out in
+            try out.write(contentsOf:digest)
+            try out.write(contentsOf:bytes)
+        }
         // A subsequent save still verifies the bytes on disk and every referenced
         // object, but need not decode thousands of unchanged page descriptors.
         return cacheValidated(manifest,digest:digest,cost:bytes.count)
     }
 
     package static func write(_ snapshot: DocumentSnapshot, at folder: URL, replacing old: State?, writer: UUID,
-                              position: ReadingPosition?, pdf: (String)->URL, image: (String)->URL, audio: @escaping (String)->URL) throws -> State {
-        if old == nil { try fm.createDirectory(at:folder.appendingPathComponent("Objects"),withIntermediateDirectories:true) }
+                              position: ReadingPosition?, pdf: (String)->URL, image: (String)->URL, audio: @escaping (String)->URL, inkClock:Data? = nil) throws -> State {
+        if old == nil {
+            guard !fm.fileExists(atPath:folder.appendingPathComponent(index).path) else { throw NativePackage.invalid }
+            try fm.createDirectory(at:folder.appendingPathComponent("Objects"),withIntermediateDirectories:true)
+        }
         let blobs = try objects(folder)
         if let old { try verifyObjects(old,in:folder) }
         return try NativePackage.withRecords(snapshot,pdf:pdf,image:image,audio:audio) { bytes,entries,files in
             var manifest = try NativePackage.validateManifest(bytes).0
+            manifest.inkClock = inkClock
             manifest.fileWriter = writer; manifest.readingPosition = position
             for (entry,file) in zip(entries,files) {
                 let target = blobs.appendingPathComponent(entry.sha256)
@@ -136,19 +157,16 @@ extension NotebookFilePackage {
                     try verify(entry,in:blobs.path)
                     continue
                 }
-                let staging = blobs.appendingPathComponent(UUID().uuidString)
-                defer { try? fm.removeItem(at:staging) }
-                try copy(entry,from:file,to:staging)
-                try fm.moveItem(at:staging,to:target)
+                try copy(entry,from:file,to:target)
             }
             return try publish(manifest,at:folder,replacing:old)
         }
     }
 
-    /// Only valid for add-ink transactions, which cannot introduce a new media
+    /// Only valid for ink transactions, which cannot introduce a new media
     /// resource or change page structure. Also handles a reading-anchor-only save.
     package static func update(_ previous: State, at folder: URL, pages: [CommittedPage], revision: Int,
-                               cues: [AudioCue]?, writer: UUID, position: ReadingPosition?) throws -> State {
+                               cues: [AudioCue]?, writer: UUID, position: ReadingPosition?, inkClock:Data? = nil) throws -> State {
         let blobs = try objects(folder), encoder = PropertyListEncoder()
         try verifyObjects(previous,in:folder)
         encoder.outputFormat = .binary
@@ -164,9 +182,12 @@ extension NotebookFilePackage {
             let target = blobs.appendingPathComponent(hash)
             let entry = NativePackage.Entry(kind:.page,key:page.page.id.uuidString,sha256:hash,size:data.count)
             if fm.fileExists(atPath:target.path) { try verify(entry,in:blobs.path) }
-            else { try data.write(to:target,options:.atomic) }
+            else {
+                try NativePackage.publish(to:target,syncParent:false) { try $0.write(contentsOf:data) }
+            }
             manifest.entries[i] = entry
         }
+        if !pages.isEmpty || inkClock != nil { manifest.inkClock = inkClock }
         manifest.revision = revision; manifest.cues = cues; manifest.fileWriter = writer; manifest.readingPosition = position
         return try publish(manifest,at:folder,replacing:previous)
     }

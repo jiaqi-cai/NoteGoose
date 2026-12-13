@@ -12,13 +12,19 @@ final class Database {
         guard sqlite3_open_v2(url?.path ?? ":memory:", &handle, access | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK,
               let handle else {
             let reason = handle.map { String(cString: sqlite3_errmsg($0)) } ?? String(localized: "无法打开数据库")
+            let space = handle.map { Self.outOfSpace(sqlite3_errcode($0),system:sqlite3_system_errno($0)) } ?? false
             sqlite3_close(handle)
+            if space { throw CocoaError(.fileWriteOutOfSpace) }
             throw NoteError.invalid(reason)
         }
         db = handle
         sqlite3_busy_timeout(db, 5000)
     }
     deinit { sqlite3_close(db) }
+    /// Constrain only the connection inspecting an untrusted SQLite snapshot.
+    func limitReadSize(_ bytes:Int) {
+        sqlite3_limit(db,SQLITE_LIMIT_LENGTH,Int32(bytes))
+    }
     private func check(_ result: Int32) throws {
         guard result == SQLITE_OK else { throw NoteError.invalid(String(cString: sqlite3_errmsg(db))) }
     }
@@ -66,12 +72,21 @@ final class Database {
             throw error
         }
     }
+    static func outOfSpace(_ code:Int32, system:Int32) -> Bool {
+        let primary = code & 0xff
+        return primary == SQLITE_FULL ||
+            ((primary == SQLITE_IOERR || primary == SQLITE_CANTOPEN) && system == ENOSPC)
+    }
+
     func backup(to destination: URL,progress:Progress? = nil) throws {
         let temp = destination.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".import")
         defer { try? FileManager.default.removeItem(at: temp) }
         do {
             let target = try Database(temp)
             guard let copy = sqlite3_backup_init(target.db, "main", db, "main") else {
+                if Self.outOfSpace(sqlite3_errcode(target.db),system:sqlite3_system_errno(target.db)) {
+                    throw CocoaError(.fileWriteOutOfSpace)
+                }
                 throw NoteError.invalid(String(cString: sqlite3_errmsg(target.db)))
             }
             var step: Int32
@@ -82,8 +97,12 @@ final class Database {
                 }
                 step = sqlite3_backup_step(copy,256)
             } while step == SQLITE_OK
+            let system = sqlite3_system_errno(target.db)
             let finish = sqlite3_backup_finish(copy)
             guard step == SQLITE_DONE, finish == SQLITE_OK else {
+                if Self.outOfSpace(step,system:system) || Self.outOfSpace(finish,system:sqlite3_system_errno(target.db)) {
+                    throw CocoaError(.fileWriteOutOfSpace)
+                }
                 throw NoteError.invalid(String(localized: "SQLite 备份失败（\(step) / \(finish)）"))
             }
             // A standalone snapshot must open read-only before it has WAL sidecars.

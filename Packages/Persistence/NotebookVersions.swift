@@ -56,19 +56,18 @@ extension NotebookStore {
         SHA256.hash(data:data).map { String(format:"%02x",$0) }.joined()
     }
 
-    private static func versionAssets(_ snapshot:DocumentSnapshot) -> [String:Set<String>] {
-        let book = snapshot.document
+    private static func versionAssets(_ book:Notebook,images:Set<String>,audio:[DocumentAudio]) -> [String:Set<String>] {
         var pdf = Set(book.pages.compactMap(book.hash(for:)))
         if let primary = book.sourceHash { pdf.insert(primary) }
-        return ["pdf":pdf,"image":Set(snapshot.pages.flatMap { $0.images.map { $0.resource.hash } }),
-                "audio":Set(snapshot.audio.map { $0.resource.hash })]
+        return ["pdf":pdf,"image":images,"audio":Set(audio.map { $0.resource.hash })]
     }
 
     @discardableResult public nonisolated func createVersion(of document:UUID,label:String) async throws -> UUID {
         let name = label.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !name.isEmpty,!name.contains("\0") else { throw NoteError.invalid("请输入版本名称") }
         let captured = try await snapshot(document)
-        let required = Self.versionAssets(captured)
+        let images = Set(captured.pages.flatMap { $0.images.map { $0.resource.hash } })
+        let required = Self.versionAssets(captured.document,images:images,audio:captured.audio)
         try await Task.detached {
             for (kind,hashes) in required {
                 for hash in hashes {
@@ -132,18 +131,25 @@ extension NotebookStore {
         }
     }
 
-    private static func readVersion(_ id:UUID,of document:UUID,db:Database) throws -> DocumentSnapshot {
+    // Restore can inspect one version page at a time without retaining all
+    // its decoded strokes. Opening a version collects the same verified rows.
+    private static func readVersion(_ id:UUID,of document:UUID,db:Database,
+                                    images:[String:ImageResource]? = nil,
+                                    visit:(CommittedPage)->Void) throws -> VersionHeader {
         let key = Value.text(id.uuidString), decoder = PropertyListDecoder()
         guard let header = try db.query("SELECT metadata,digest,revision,pageCount FROM notebook_versions WHERE id=? AND doc=?",[key,.text(document.uuidString)],read:{ row in
             let bytes = Database.data(row)
             guard digest(bytes) == String(cString:sqlite3_column_text(row,1)) else { throw NoteError.invalid("版本目录校验和不符") }
             let header = try decoder.decode(VersionHeader.self,from:bytes)
-            guard header.document.id == document,header.revision == sqlite3_column_int64(row,2),
+            guard header.document.id == document,(0..<Int.max).contains(header.revision),
+                  header.revision == sqlite3_column_int64(row,2),
                   header.document.pages.count == sqlite3_column_int64(row,3),!header.pages.isEmpty else { throw NoteError.invalid("版本目录引用不一致") }
             return header
         }).first else { throw NoteError.invalid("找不到此版本") }
         var index = 0
-        let pages = try db.query("""
+        var validation = try images.map { try DocumentValidation(header.document,images:$0) }
+        var imageHashes = Set<String>()
+        _ = try db.query("""
             SELECT p.position,p.hash,b.content FROM version_pages p JOIN version_payloads b ON p.hash=b.hash
             WHERE p.version=? ORDER BY p.position
             """,[key]) { row in
@@ -153,30 +159,36 @@ extension NotebookStore {
                   index == sqlite3_column_int64(row,0),hash == header.pages[index],hash == digest(bytes) else { throw NoteError.invalid("历史页校验失败") }
             let page = try decoder.decode(CommittedPage.self,from:bytes)
             guard page.page == header.document.pages[index] else { throw NoteError.invalid("历史页归属不符") }
+            try validation?.validate(page)
+            imageHashes.formUnion(page.images.map { $0.resource.hash })
+            visit(page)
             index += 1
-            return page
         }
-        guard pages.count == header.pages.count,pages.count == header.document.pages.count else { throw NoteError.invalid("历史版本缺页") }
-        let result = DocumentSnapshot(document:header.document,revision:header.revision,pages:pages,audio:header.audio,cues:header.cues,tags:header.tags)
+        guard index == header.pages.count,index == header.document.pages.count else { throw NoteError.invalid("历史版本缺页") }
         let declared = try db.query("SELECT kind,hash FROM version_assets WHERE version=?",[key]) {
             String(cString:sqlite3_column_text($0,0))+"/"+String(cString:sqlite3_column_text($0,1))
         }
-        let required = versionAssets(result).flatMap { kind,hashes in hashes.map { kind+"/"+$0 } }
+        let required = versionAssets(header.document,images:imageHashes,audio:header.audio).flatMap { kind,hashes in hashes.map { kind+"/"+$0 } }
         guard Set(declared) == Set(required) else { throw NoteError.invalid("版本资源清单与内容不符") }
-        return result
+        return header
     }
 
-    static func validateHistory(in database:Database) throws {
+    static func validateHistory(in database:Database,images:[String:ImageResource]) throws {
         let versions = try database.query("SELECT id,doc FROM notebook_versions") { row in
             guard let id = UUID(uuidString:String(cString:sqlite3_column_text(row,0))),
                   let doc = UUID(uuidString:String(cString:sqlite3_column_text(row,1))) else { throw NoteError.invalid("历史版本身份损坏") }
             return (id,doc)
         }
-        for (id,doc) in versions { _ = try readVersion(id,of:doc,db:database) }
+        for (id,doc) in versions { _ = try readVersion(id,of:doc,db:database,images:images) { _ in } }
     }
 
     public func versionSnapshot(_ id:UUID,of document:UUID) throws -> DocumentSnapshot {
-        try db.transaction(write:false) { try Self.readVersion(id,of:document,db:db) }
+        try db.transaction(write:false) {
+            var pages = [CommittedPage]()
+            let header = try Self.readVersion(id,of:document,db:db) { pages.append($0) }
+            return DocumentSnapshot(document:header.document,revision:header.revision,pages:pages,
+                                    audio:header.audio,cues:header.cues,tags:header.tags)
+        }
     }
 
     public nonisolated func restoreVersion(_ id:UUID,of document:UUID,folder:UUID?,title:String,

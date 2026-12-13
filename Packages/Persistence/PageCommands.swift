@@ -75,8 +75,17 @@ private struct PageOperation: Codable {
 }
 
 extension NotebookStore {
+    // A deletion received from another device is not a local undo command.
+    // Keep the historical add, but skip it until that stroke is present again.
+    private static let undoCandidate = """
+        doc=? AND undoneBy IS NULL AND command NOT IN ('undo','redo')
+        AND (command!='addStroke' OR EXISTS (
+            SELECT 1 FROM strokes s JOIN pages p ON p.id=s.page
+            WHERE s.id=operations.target AND p.doc=operations.doc))
+        """
+
     public func canUndo(_ document: UUID) throws -> Bool {
-        try db.query("SELECT 1 FROM operations WHERE doc=? AND undoneBy IS NULL AND command NOT IN ('undo','redo') LIMIT 1",
+        try db.query("SELECT 1 FROM operations WHERE \(Self.undoCandidate) LIMIT 1",
                      [.text(document.uuidString)]) { _ in true }.first ?? false
     }
 
@@ -90,7 +99,7 @@ extension NotebookStore {
         switch command {
         case let .transferPages(_,to:target,before:_): return try notebook(target)
         case .undo:
-            sql = "SELECT COALESCE(target,''),command FROM operations WHERE doc=? AND undoneBy IS NULL AND command NOT IN ('undo','redo') ORDER BY revision DESC LIMIT 1"
+            sql = "SELECT COALESCE(target,''),command FROM operations WHERE \(Self.undoCandidate) ORDER BY revision DESC LIMIT 1"
         case .redo:
             sql = "SELECT COALESCE(op.target,''),op.command FROM redo_stack r JOIN operations op ON op.id=r.operation WHERE r.doc=? ORDER BY r.undoRevision DESC LIMIT 1"
         default: return nil
@@ -219,7 +228,7 @@ extension NotebookStore {
                     let peer = move.peer(of:current.id), peerOp = move.operation(in:peer)
                     let head = forward
                         ? "SELECT operation FROM redo_stack WHERE doc=? ORDER BY undoRevision DESC LIMIT 1"
-                        : "SELECT id FROM operations WHERE doc=? AND undoneBy IS NULL AND command NOT IN ('undo','redo') ORDER BY revision DESC LIMIT 1"
+                        : "SELECT id FROM operations WHERE \(Self.undoCandidate) ORDER BY revision DESC LIMIT 1"
                     guard try db.query(head,[.text(peer.uuidString)],read:{ String(cString:sqlite3_column_text($0,0)) }).first == peerOp.uuidString else {
                         throw NoteError.invalid(forward ? "请先重做另一本笔记中的前序编辑" : "请先撤销另一本笔记中较新的编辑")
                     }
@@ -846,7 +855,7 @@ extension NotebookStore {
             case .undo:
                 guard let op = try db.query("""
                     SELECT id,command,target,detail FROM operations
-                    WHERE doc=? AND undoneBy IS NULL AND command NOT IN ('undo','redo') ORDER BY revision DESC LIMIT 1
+                    WHERE \(Self.undoCandidate) ORDER BY revision DESC LIMIT 1
                     """, [document], read:{ row in
                         (String(cString:sqlite3_column_text(row,0)),String(cString:sqlite3_column_text(row,1)),
                          String(cString:sqlite3_column_text(row,2)),Database.data(row,3))
@@ -900,5 +909,32 @@ extension NotebookStore {
             try linkOperation(requestID,on:focus,stroke:nil,time:time)
             return PageEditResult(notebook:note,focus:focus,canUndo:try canUndo(note.id),canRedo:try canRedo(note.id),selectedRefs:op.selection)
         }
+    }
+}
+
+extension NotebookStore {
+    // Deleting a page, moving it to another document or undoing its creation
+    // preserves cover/outline targets so they can come back on undo or redo.
+    // Consult the journal only when a target is absent from the current pages.
+    static func detachedPageIDs(in db:Database,document:UUID) throws -> Set<UUID> {
+        let decoder = PropertyListDecoder()
+        var ids = Set<UUID>()
+        _ = try db.query("""
+            SELECT detail FROM operations WHERE doc=? AND detail IS NOT NULL AND command IN
+            ('deletePage','deletePages','transferPages','copyPage','copyPages','insertPage','insertTemplate','insertPDFPages')
+            """,[.text(document.uuidString)]) { row in
+            let op = try decoder.decode(PageOperation.self,from:Database.data(row))
+            switch op.inverse {
+            case .restorePages(let rows): ids.formUnion(rows.map { $0.page.id })
+            case .restore(let page,_,_): ids.insert(page.id)
+            case .transfer(let move,_):
+                ids.formUnion(move.entries.map { $0.original.id })
+                if let replacement = move.replacement { ids.insert(replacement.id) }
+            case .remove(let id): ids.insert(id)
+            case .removeBatch(let batch,_): ids.formUnion(batch)
+            default: break
+            }
+        }
+        return ids
     }
 }

@@ -12,6 +12,32 @@ import SearchEngine
 import InkEngine
 import EditorKit
 
+/// A .notegoose document is a file package. File coordination also delivers
+/// changes to its contents (including a replaced manifest) to this presenter.
+/// Never read or save synchronously while the provider is coordinating a write.
+private final class ExternalInkPresenter: NSObject, NSFilePresenter {
+    let presentedItemURL: URL?
+    let presentedItemOperationQueue = OperationQueue()
+    private let notify: @MainActor @Sendable (Bool) -> Void
+
+    init(url:URL, notify:@escaping @MainActor @Sendable (Bool) -> Void) {
+        presentedItemURL = url
+        self.notify = notify
+        super.init()
+        presentedItemOperationQueue.maxConcurrentOperationCount = 1
+    }
+    func presentedItemDidChange() {
+        Task { @MainActor [notify] in notify(false) }
+    }
+    func presentedItemDidGain(_ version:NSFileVersion) { presentedItemDidChange() }
+    func presentedSubitemDidChange(at url:URL) { presentedItemDidChange() }
+    func presentedSubitemDidAppear(at url:URL) { presentedItemDidChange() }
+    func presentedItemDidMove(to newURL:URL) {
+        // Resolve the saved bookmark again instead of trusting an arbitrary URL.
+        Task { @MainActor [notify] in notify(true) }
+    }
+}
+
 /// Shared by the SwiftUI reader and the browser's separate hosting controller.
 /// Writing preferences are global. Each window owns its reading preferences.
 @MainActor
@@ -54,6 +80,11 @@ final class LibraryModel: ObservableObject {
     private var peerEvents = [WindowEdit]()
     private var peerRefresh: Task<Void,Never>?
     private var peerSubscription: AnyCancellable?
+    private var externalObservation: AnyCancellable?
+    private var externalSetup: Task<Void,Never>?
+    private var externalDelay: Task<Void,Never>?
+    private var externalToken = UUID()
+    private var externalReadPending = false
     let dragWindow = UUID()
     private static let dragWindows = NSMapTable<NSUUID,LibraryModel>.strongToWeakObjects()
 
@@ -101,7 +132,10 @@ final class LibraryModel: ObservableObject {
     @Published var recovery: OriginalRecoverySession?
     private var verifiedContent: NotebookStore.ContentVersion?
     @Published var active: Notebook? {
-        didSet { verifiedContent = nil }
+        didSet {
+            verifiedContent = nil
+            if oldValue?.id != active?.id { stopObservingInk() }
+        }
     }
     @Published private(set) var pageGeneration = 0
     @Published private(set) var canUndoEdit = false
@@ -192,15 +226,11 @@ final class LibraryModel: ObservableObject {
         }
         deinit { if scoped { url.stopAccessingSecurityScopedResource() } }
     }
-    private final class FileRequest {
+    private enum FileIntent { case open, importCopy }
+    private struct FileRequest {
         let files:[FileSelection]
-        let destination:URL?
-        private let destinationScoped:Bool
-        init(_ files:[FileSelection],destination:URL?) {
-            self.files = files; self.destination = destination
-            destinationScoped = destination?.startAccessingSecurityScopedResource() ?? false
-        }
-        deinit { if destinationScoped { destination?.stopAccessingSecurityScopedResource() } }
+        let intent:FileIntent
+        let destination:FileSelection?
     }
     private var fileRequests = [FileRequest]()
     private var acceptsFileRequests = false
@@ -210,16 +240,16 @@ final class LibraryModel: ObservableObject {
         acceptsFileRequests = true
         scheduleFileRequests()
     }
-    func openFiles(_ urls:[URL]) { receiveFiles(urls) }
+    func openFiles(_ urls:[URL]) { enqueueFiles(urls,intent:.open) }
 
     func receiveImportedFiles(_ urls:[URL],destination:URL?) {
-        receiveFiles(urls,destination:destination)
+        enqueueFiles(urls,intent:.importCopy,destination:destination)
     }
 
-    func receiveFiles(_ urls: [URL],destination:URL? = nil) {
+    private func enqueueFiles(_ urls:[URL],intent:FileIntent,destination:URL? = nil) {
         let files = urls.filter(\.isFileURL).map(FileSelection.init)
         guard !files.isEmpty else { return }
-        fileRequests.append(FileRequest(files,destination:destination))
+        fileRequests.append(FileRequest(files:files,intent:intent,destination:destination.map(FileSelection.init)))
         scheduleFileRequests()
     }
     private func scheduleFileRequests() {
@@ -231,6 +261,8 @@ final class LibraryModel: ObservableObject {
         openingFile = true
         let task = Task {
             defer { fileImportTask = nil; openingFile = false; working = false }
+            // Retain both picker grants through password prompts and publication.
+            defer { withExtendedLifetime(request) {} }
             guard await readerViewport?.finishInlineText() != false else { return }
             working = true
             if files.count > 1 && files.contains(where:{ NotebookFileKind.resolve($0.url.pathExtension) == .backup }) {
@@ -246,7 +278,8 @@ final class LibraryModel: ObservableObject {
             var failures = [String]()
             for file in files {
                 if Task.isCancelled { break }
-                do { try await importSelection(file.url,into:folderID,requestedDestination:request.destination,openAfter:files.count == 1) }
+                do { try await handleSelection(file.url,into:folderID,intent:request.intent,
+                                               requestedDestination:request.destination?.url,openAfter:files.count == 1) }
                 catch is CancellationError { continue }
                 catch { failures.append(file.url.lastPathComponent+" · "+error.localizedDescription) }
             }
@@ -274,6 +307,8 @@ final class LibraryModel: ObservableObject {
             // Both library switching and backup restoration replace the store.
             // A canceled import can still return a partially committed report.
             guard let oldValue, oldValue !== store else { return }
+            stopObservingInk()
+            resetPasswordSession()
             inboxImportTask?.cancel()
             inboxImportTask = nil
             endImportProgress(importProgressToken)
@@ -292,6 +327,20 @@ final class LibraryModel: ObservableObject {
         var additionalURLs: [URL] = []
         var temporaryDirectory: URL? = nil
         var urls: [URL] { [url] + additionalURLs }
+
+        static func screenshot(_ bytes:Data) throws -> Self {
+            let fm = FileManager.default
+            let directory = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
+            try fm.createDirectory(at:directory,withIntermediateDirectories:false)
+            do {
+                let file = directory.appendingPathComponent("NoteGoose.png")
+                try bytes.write(to:file,options:.atomic)
+                return Self(url:file,temporaryDirectory:directory)
+            } catch {
+                try? fm.removeItem(at:directory)
+                throw error
+            }
+        }
     }
 
     var pinnedPageRail: Bool {
@@ -416,7 +465,7 @@ final class LibraryModel: ObservableObject {
     // password challenge retryable, and show the name of the unreadable item.
     private func scanHome(_ folder:URL,store:NotebookStore) async throws -> LibraryCatalog {
         try await withPDFPasswords {
-            try await store.reconciledFileCatalog(in:folder,includingExternal:false,onUnreadable:{ [weak self] url,error in
+            try await store.reconciledFileCatalog(in:folder,includingExternal:true,onUnreadable:{ [weak self] url,error in
                 if error is PDFPasswordRequest { throw error }
                 await self?.reportUnreadableFile(url,error:error)
             }) { try PDFSource.pages($0) }
@@ -460,10 +509,26 @@ final class LibraryModel: ObservableObject {
     /// file. Only loose files are candidates, including PDFs, images and
     /// ZIP archives.
     func watchDocumentInbox() async {
+        if active != nil, externalObservation == nil { observeExternalInk() }
         while !Task.isCancelled {
             await importFromDocumentInbox()
             do { try await Task.sleep(for:.seconds(3)) } catch { return }
         }
+    }
+
+    weak var presentingScene: UIWindowScene?
+    private var canPresentInbox: Bool { presentingScene?.activationState == .foregroundActive }
+
+    func suspendInbox() {
+        stopObservingInk()
+        inboxImportTask?.cancel()
+    }
+
+    func disconnectWindow() {
+        stopObservingInk()
+        cancelDocumentImport()
+        resetPasswordSession()
+        presentingScene = nil
     }
 
     func cancelDocumentImport() {
@@ -472,7 +537,7 @@ final class LibraryModel: ObservableObject {
     }
 
     private func importFromDocumentInbox() async {
-        guard acceptsFileRequests else { return }
+        guard acceptsFileRequests, canPresentInbox else { return }
         guard let store, let filesDirectory, !importingDocuments, !working,
               archiveProgress == nil, passwordRequest == nil else { return }
         if let autoImportPausedUntil, autoImportPausedUntil > Date() { return }
@@ -481,7 +546,7 @@ final class LibraryModel: ObservableObject {
         guard !first.isEmpty else { return }
         do { try await Task.sleep(for:.milliseconds(1200)) } catch { return }
         let second = await Task.detached { LibraryModel.scanInbox(library:library) }.value
-        guard self.store === store, self.filesDirectory == library, !working, !importingDocuments,
+        guard canPresentInbox, self.store === store, self.filesDirectory == library, !working, !importingDocuments,
               archiveProgress == nil, passwordRequest == nil, !Task.isCancelled else { return }
         var latest = [String:InboxCandidate]()
         for item in second { latest[item.key] = item }
@@ -493,6 +558,10 @@ final class LibraryModel: ObservableObject {
         let task = Task { [weak self] in
             await store.importDocuments(requests,inspectPDF:{ try PDFSource.pages($0) },
                 allowsPDFVersion:{ try PDFProtection.permissions($0).copy },
+                recover:{ [weak self] error in
+                    guard let self else { throw CancellationError() }
+                    return try await self.resolvePDFChallenge(error,automatic:true)
+                },
                 progress:{ [weak self] update in
                     Task { @MainActor [weak self] in self?.applyImportProgress(update,token:token) }
                 })
@@ -508,7 +577,7 @@ final class LibraryModel: ObservableObject {
         let report = await task.value
         guard isCurrent() else { return }
         if report.didChangeLibrary {
-            let contents = try? await store.fileCatalog(in:filesDirectory)
+            let contents = try? await store.fileCatalog(in:filesDirectory,includingExternal:true)
             guard isCurrent() else { return }
             let visits = try? await store.recentDocuments()
             guard isCurrent() else { return }
@@ -670,34 +739,54 @@ final class LibraryModel: ObservableObject {
     @Published private(set) var passwordRequest: PDFPasswordRequest?
     private var passwordReply: CheckedContinuation<Bool,Never>?
 
-    func finishPassword(accepted: Bool) {
+    private(set) var passwordSession = PDFPasswordSession()
+
+    private func resetPasswordSession() {
+        passwordSession.close()
+        passwordSession = PDFPasswordSession()
+        finishPassword(accepted:false)
+    }
+
+    func finishPassword(accepted: Bool, id: UUID? = nil) {
+        if let id, passwordRequest?.id != id { return }
         let reply = passwordReply
         passwordReply = nil
         passwordRequest = nil
         reply?.resume(returning:accepted)
     }
 
+    private func resolvePDFChallenge(_ error: Error, automatic: Bool) async throws -> Bool {
+        guard let request = error as? PDFPasswordRequest else { return false }
+        try Task.checkCancellation()
+        if automatic && !canPresentInbox { throw CancellationError() }
+        guard passwordReply == nil else { throw NoteError.invalid(String(localized: "请先完成当前原件的密码验证")) }
+        let accepted = await withTaskCancellationHandler {
+            await withCheckedContinuation { reply in
+                passwordReply = reply
+                passwordRequest = request
+            }
+        } onCancel: { [weak self] in
+            Task { @MainActor in self?.finishPassword(accepted:false,id:request.id) }
+        }
+        guard accepted else { throw CancellationError() }
+        return true
+    }
+
     func withPDFPasswords<T>(_ perform: () async throws -> T) async throws -> T {
         while true {
             try Task.checkCancellation()
             do { return try await perform() }
-            catch let request as PDFPasswordRequest {
-                guard passwordReply == nil else { throw NoteError.invalid(String(localized: "请先完成当前原件的密码验证")) }
-                let accepted = await withCheckedContinuation { reply in
-                    passwordReply = reply
-                    passwordRequest = request
-                }
-                guard accepted else { throw CancellationError() }
-            }
+            catch { guard try await resolvePDFChallenge(error,automatic:false) else { throw error } }
         }
     }
 
     private func sourcePermissions(_ note: Notebook,store: NotebookStore) async throws -> PDFPermissions {
-        try await withPDFPasswords {
+        let session = passwordSession
+        return try await withPDFPasswords {
             try await Task.detached {
                 var rights = PDFPermissions.unrestricted
                 for hash in Set(note.pages.compactMap(note.hash(for:))) {
-                    rights = try rights.combined(with:PDFProtection.permissions(store.asset(hash)))
+                    rights = try rights.combined(with:PDFProtection.permissions(store.asset(hash),session:session))
                 }
                 return rights
             }.value
@@ -709,13 +798,13 @@ final class LibraryModel: ObservableObject {
         working = true; defer { working = false }
         message = nil
         do {
-            try await importSelection(url,into:folderID,openAfter:true)
+            try await handleSelection(url,into:folderID,intent:.open,openAfter:true)
             return true
         } catch is CancellationError { return false }
         catch { message = error.localizedDescription; return false }
     }
 
-    private func importSelection(_ url:URL?,into folder:UUID?,requestedDestination:URL? = nil,openAfter:Bool) async throws {
+    private func handleSelection(_ url:URL?,into folder:UUID?,intent:FileIntent,requestedDestination:URL? = nil,openAfter:Bool) async throws {
         if let url, NotebookFileKind.resolve(url.pathExtension) == .backup {
             guard let restoredDirectory, queue.isEmpty, await savePositions() else {
                 throw NoteError.invalid(String(localized: "请返回资料库后恢复备份"))
@@ -734,57 +823,45 @@ final class LibraryModel: ObservableObject {
             try await loadLibrary(id)
             return
         }
-        guard let store = self.store else { throw NoteError.invalid(String(localized: "资料库尚未打开")) }
+        guard let store, let filesDirectory else { throw NoteError.invalid(String(localized: "资料库尚未打开")) }
         if let url {
-            let access = url.startAccessingSecurityScopedResource()
-            defer { if access { url.stopAccessingSecurityScopedResource() } }
             let ext = url.pathExtension.lowercased()
-            let isDirectory = (try? url.resourceValues(forKeys:[.isDirectoryKey]).isDirectory) == true
-            let local = filesDirectory.map { LocalDocuments.contains(url,in:$0) } ?? false
-            if isDirectory, local, NotebookFileKind.resolve(ext) != .working, let filesDirectory {
-                // Re-importing an existing folder into itself would duplicate
-                // its notebooks and retire the original files.
+            let workingPackage = NotebookFileKind.resolve(ext) == .working
+            // A provider may not have materialized a package yet. Let the
+            // coordinated read decide, never fall through to copy on error.
+            if workingPackage, intent == .open {
+                let doc = try await readDocument(url,store:store)
+                if openAfter { await open(doc) }
+                return
+            }
+            let local = LocalDocuments.contains(url,in:filesDirectory)
+            let localFolder = local && !workingPackage && (try? url.resourceValues(forKeys:[.isDirectoryKey]).isDirectory) == true
+            if localFolder, requestedDestination == nil {
                 catalog = try await scanHome(filesDirectory,store:store)
                 return
             }
-            if NotebookFileKind.resolve(ext) == .working, isDirectory, local, let filesDirectory {
-                let doc = try await withPDFPasswords {
-                    try await store.openWorkingFile(url,preservingConflictsIn:filesDirectory) { try PDFSource.pages($0) }
-                }
-                if let entry = try await store.catalogEntry(forOpenedFile:doc.id), !entry.trashed,
-                   let slot = catalog.entries.firstIndex(where:{ $0.id == doc.id }) {
-                    if catalog.entries[slot] != entry {
-                        var entries = catalog.entries
-                        entries[slot] = entry
-                        catalog = LibraryCatalog(folders:catalog.folders,entries:entries)
-                    }
-                } else {
-                    // A new identity can replace a stale link after an external edit.
-                    catalog = try await store.fileCatalog(in:filesDirectory)
-                }
-                if openAfter { await open(doc) }
-                return
-            }
+            let destination = requestedDestination ?? (local ? url.deletingLastPathComponent() : filesDirectory)
+            let external = try Self.isExternal(destination,home:filesDirectory)
             if ext == "json" {
+                if external { try NotebookStore.validateImportDestination(destination) }
                 let (mapping, strokes) = try await Task.detached { try HandwritingFile.load(url) }.value
                 let doc = try await store.importRecording(title: url.deletingPathExtension().lastPathComponent,
                                                           pageMapping: mapping, strokes: strokes, folder: folder)
-                let destination = importDestination(for:url,requested:requestedDestination) ?? filesDirectory
-                if let destination { _ = try await store.createWorkingFile(doc.id,in:destination) }
-                catalog = try await store.fileCatalog(in:filesDirectory)
+                _ = try await store.createWorkingFile(doc.id,in:destination,external:external)
+                catalog = try await store.fileCatalog(in:filesDirectory,includingExternal:true)
                 if openAfter { await open(doc) }
                 return
             }
-            if let requestedDestination, let filesDirectory, !LocalDocuments.contains(requestedDestination,in:filesDirectory) {
-                throw NoteError.invalid(String(localized: "请选择 NoteGoose 资料库内的目标文件夹"))
-            }
-            guard let destination = importDestination(for:url,requested:requestedDestination) else { throw NoteError.invalid(String(localized: "资料库尚未就绪")) }
-            let policy:DocumentImportRequest.SourcePolicy = local ? .quarantine : .keep
+            let policy:DocumentImportRequest.SourcePolicy = local && !workingPackage && !localFolder ? .quarantine : .keep
             let token = beginImportProgress(DocumentImportProgress(phase:.preparing,completed:0,total:1,current:url.lastPathComponent))
             let report = await store.importDocuments(
-                [DocumentImportRequest(url:url,destination:destination,policy:policy)],
+                [DocumentImportRequest(url:url,destination:destination,policy:policy,externalDestination:external)],
                 inspectPDF:{ try PDFSource.pages($0) },
                 allowsPDFVersion:{ try PDFProtection.permissions($0).copy },
+                recover:{ [weak self] error in
+                    guard let self else { throw CancellationError() }
+                    return try await self.resolvePDFChallenge(error,automatic:false)
+                },
                 progress:{ [weak self] update in Task { @MainActor [weak self] in self?.applyImportProgress(update,token:token) } })
             endImportProgress(token)
             for item in report.imported {
@@ -794,7 +871,7 @@ final class LibraryModel: ObservableObject {
                 }
             }
             if report.didChangeLibrary {
-                catalog = try await store.fileCatalog(in:filesDirectory)
+                catalog = try await store.fileCatalog(in:filesDirectory,includingExternal:true)
                 tabs.reconcile(with:Set(catalog.entries.filter { !$0.trashed }.map(\.id)))
             }
             if report.canceled { throw CancellationError() }
@@ -809,18 +886,54 @@ final class LibraryModel: ObservableObject {
                let doc = try? await store.notebook(first.id) { await open(doc) }
             return
         }
-        guard let destination = importDestination(for:nil) else { throw NoteError.invalid(String(localized: "资料库尚未就绪")) }
         let doc = try await store.createBlank(title: String(localized: "笔记 \(catalog.entries.count + 1)"), folder: folder, paper:ReaderPreferences.defaultPaper)
-        _ = try await store.createWorkingFile(doc.id,in:destination)
-        catalog = try await store.fileCatalog(in:filesDirectory)
+        _ = try await store.createWorkingFile(doc.id,in:filesDirectory)
+        catalog = try await store.fileCatalog(in:filesDirectory,includingExternal:true)
         if openAfter { await open(doc) }
     }
 
-    private func importDestination(for url:URL?,requested:URL? = nil) -> URL? {
-        guard let filesDirectory else { return nil }
-        if let requested, LocalDocuments.contains(requested,in:filesDirectory) { return requested }
-        if let url, LocalDocuments.contains(url,in:filesDirectory) { return url.deletingLastPathComponent() }
-        return filesDirectory
+    private static func isExternal(_ url:URL,home:URL) throws -> Bool {
+        if LocalDocuments.contains(url,in:home) { return false }
+        // Keep other restored libraries and the original-recovery area isolated.
+        guard LocalDocuments.isOutsideDocuments(url) else {
+            throw NoteError.invalid(String(localized:"请选择当前资料库或外部位置的文件或文件夹"))
+        }
+        return true
+    }
+
+    private func readDocument(_ url:URL,store:NotebookStore) async throws -> Notebook {
+        guard let filesDirectory else { throw NoteError.invalid(String(localized:"资料库尚未就绪")) }
+        let external = try Self.isExternal(url,home:filesDirectory)
+        let book = try await withPDFPasswords {
+            // Retry a partially delivered cloud package outside file coordination.
+            // Every attempt still checks the manifest, objects and file binding.
+            for pause in [250,750,1500,3000] where external && url.pathComponents.contains("com~apple~CloudDocs") {
+                do { return try await store.openWorkingFile(url,preservingConflictsIn:filesDirectory,external:true) { try PDFSource.pages($0) } }
+                catch NoteError.invalid(let reason) where reason == "原生笔记包的格式、记录长度或校验和无效" {
+                    try await Task.sleep(for:.milliseconds(pause))
+                }
+            }
+            return try await store.openWorkingFile(url,preservingConflictsIn:filesDirectory,external:external) { try PDFSource.pages($0) }
+        }
+        if let entry = try await store.catalogEntry(forOpenedFile:book.id), !entry.trashed,
+           let slot = catalog.entries.firstIndex(where:{ $0.id == book.id }) {
+            if catalog.entries[slot] != entry {
+                var entries = catalog.entries
+                entries[slot] = entry
+                catalog = LibraryCatalog(folders:catalog.folders,entries:entries)
+            }
+        } else {
+            // Reconcile both identities after a remote edit or a conflict.
+            catalog = try await store.fileCatalog(in:filesDirectory,includingExternal:true)
+        }
+        return book
+    }
+
+    private func reopen(_ id:UUID,store:NotebookStore) async throws -> Notebook {
+        guard let url = try await store.workingFile(for:id) else {
+            throw NoteError.invalid(String(localized:"笔记本当前不可用"))
+        }
+        return try await readDocument(url,store:store)
     }
 
     func readingAnchor(for id:UUID) async throws -> ReadingPosition? {
@@ -845,10 +958,7 @@ final class LibraryModel: ObservableObject {
         guard let store, !working else { return }
         working = true; defer { working = false }
         do {
-            let book: Notebook
-            if let url = try await store.workingFile(for:id) {
-                book = try await withPDFPasswords { try await store.openWorkingFile(url,preservingConflictsIn:filesDirectory) { try PDFSource.pages($0) } }
-            } else { book = try await store.notebook(id) }
+            let book = try await reopen(id,store:store)
             if let search, !book.pages.contains(where:{ $0.id == search.destination.page }) { throw NoteError.invalid(String(localized: "搜索结果的页面已移除")) }
             await open(book,at:pageID,search:search,initialAnchor:initialAnchor)
         }
@@ -875,7 +985,7 @@ final class LibraryModel: ObservableObject {
             if let filesDirectory {
                 for note in results { _ = try await store.createWorkingFile(note.id,in:filesDirectory) }
             }
-            catalog = try await store.fileCatalog(in:filesDirectory)
+            catalog = try await store.fileCatalog(in:filesDirectory,includingExternal:true)
             if let first = results.first { await open(first) }
             return true
         } catch is CancellationError { return false }
@@ -887,9 +997,7 @@ final class LibraryModel: ObservableObject {
         do {
             guard try await checkOriginals(doc) else { return }
             let rights = try await sourcePermissions(doc,store:store)
-            if let filesDirectory, try await store.workingFile(for:doc.id) == nil {
-                _ = try await store.createWorkingFile(doc.id,in:filesDirectory)
-            }
+            guard try await store.workingFile(for:doc.id) != nil else { throw NoteError.invalid(String(localized:"笔记本当前不可用")) }
             if let current = active, current.id != doc.id {
                 guard await readerViewport?.finishInlineText() != false,
                       await finishCurrentInput() else { return }
@@ -936,6 +1044,7 @@ final class LibraryModel: ObservableObject {
         currentStrokeCount = 0
         if active?.id != doc.id { readingOrigins.removeAll(); audioPlayback.stop(); audioCapture.finish() }
         active = doc
+        observeExternalInk()
         tabs.open(doc.id)
         await persistTabs()
     }
@@ -971,8 +1080,77 @@ final class LibraryModel: ObservableObject {
         Self.windowEdits.send(WindowEdit(source:ObjectIdentifier(self),library:store.root,document:document,page:page,geometry:geometry))
     }
 
+    private func notifyIncomingInk(_ pages:Set<UUID>,document:UUID,in store:NotebookStore) {
+        for page in pages {
+            let event = WindowEdit(source:ObjectIdentifier(self),library:store.root,document:document,page:page,geometry:false)
+            // Our own window filters out events it sent. Use the same idle
+            // refresh path here so a Pencil gesture is never interrupted.
+            if self.store === store, active?.id == document { enqueueRefresh(event) }
+            Self.windowEdits.send(event)
+        }
+    }
+
+    private var cloudPoll:Task<Void,Never>?
+
+    private func stopObservingInk() {
+        externalToken = UUID()
+        cloudPoll?.cancel(); cloudPoll = nil
+        externalSetup?.cancel(); externalSetup = nil
+        externalDelay?.cancel(); externalDelay = nil
+        externalReadPending = false
+        externalObservation = nil
+    }
+
+    private func observeExternalInk() {
+        stopObservingInk()
+        guard let id = active?.id, let store, presentingScene?.activationState == .foregroundActive else { return }
+        let token = externalToken
+        externalSetup = Task { [weak self] in
+            guard let url = try? await store.externalWorkingFile(for:id),
+                  let self, self.externalToken == token, self.store === store, self.active?.id == id,
+                  self.presentingScene?.activationState == .foregroundActive else { return }
+            let selection = FileSelection(url)
+            let presenter = ExternalInkPresenter(url:url) { [weak self] moved in
+                guard let self, self.externalToken == token else { return }
+                if moved { self.observeExternalInk() }
+                else { self.requestExternalInk() }
+            }
+            NSFileCoordinator.addFilePresenter(presenter)
+            self.externalObservation = AnyCancellable {
+                NSFileCoordinator.removeFilePresenter(presenter)
+                withExtendedLifetime(selection) {}
+            }
+            // Cover the interval between the initial read and registration.
+            self.requestExternalInk()
+            if url.pathComponents.contains("com~apple~CloudDocs") {
+                // The initial notification may precede the referenced objects.
+                // Check again even if the provider does not send a second event.
+                self.cloudPoll = Task { [weak self] in
+                    while !Task.isCancelled {
+                        do { try await Task.sleep(for:.seconds(3)) } catch { return }
+                        guard let self,self.externalToken == token else { return }
+                        self.requestExternalInk()
+                    }
+                }
+            }
+        }
+    }
+
+    private func requestExternalInk() {
+        guard externalDelay == nil, !externalReadPending else { return }
+        externalDelay = Task { [weak self] in
+            do { try await Task.sleep(for:.milliseconds(180)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.externalDelay = nil
+            guard self.presentingScene?.activationState == .foregroundActive else { return }
+            self.externalReadPending = true
+            self.schedulePeerRefresh()
+        }
+    }
+
     func reconcileForeground() {
         guard let store,let note = active else { return }
+        observeExternalInk()
         enqueueRefresh(WindowEdit(source:ObjectIdentifier(self),library:store.root,document:note.id,page:nil,geometry:true))
     }
 
@@ -990,7 +1168,7 @@ final class LibraryModel: ObservableObject {
     }
 
     private func schedulePeerRefresh() {
-        guard peerRefresh == nil,!peerEvents.isEmpty else { return }
+        guard peerRefresh == nil, externalReadPending || !peerEvents.isEmpty else { return }
         peerRefresh = Task { await refreshPeerEdits() }
     }
 
@@ -1000,13 +1178,23 @@ final class LibraryModel: ObservableObject {
 
     private func refreshPeerEdits() async {
         defer { peerRefresh = nil }
-        while !peerEvents.isEmpty {
+        while externalReadPending || !peerEvents.isEmpty {
             guard let store,let before = active else { peerEvents.removeAll(); return }
             peerEvents.removeAll { $0.library != store.root || $0.document != before.id }
-            guard !peerEvents.isEmpty else { return }
+            guard externalReadPending || !peerEvents.isEmpty else { return }
             guard canRefreshPeer else {
                 if inkSaveFailed { return }
                 try? await Task.sleep(for:.milliseconds(100))
+                continue
+            }
+            if externalReadPending {
+                externalReadPending = false
+                // A provider can temporarily expose an incomplete package.
+                // Only an explicit save can acknowledge pending local edits.
+                if presentingScene?.activationState == .foregroundActive,
+                   let changed = try? await store.refreshExternalInk(before.id) {
+                    notifyIncomingInk(changed,document:before.id,in:store)
+                }
                 continue
             }
             let events = peerEvents
@@ -1148,6 +1336,7 @@ final class LibraryModel: ObservableObject {
         initialSearchOrigin = nil
         readingOrigins.removeAll()
         active = nil
+        if !importingDocuments { resetPasswordSession() }
         tabs.library()
         await persistTabs()
         // Closing/importing may still own the model. Refresh on its idle
@@ -1184,7 +1373,7 @@ final class LibraryModel: ObservableObject {
             guard active == nil else { return }
             tabs = next
             if let other = next.selected {
-                do { await open(try await store.notebook(other)) }
+                do { await open(try await reopen(other,store:store)) }
                 catch { tabs.library(); message = error.localizedDescription }
             }
         } else { tabs = next }
@@ -1199,6 +1388,7 @@ final class LibraryModel: ObservableObject {
         Task { await flush() }
     }
     func saveOnBackground() {
+        stopObservingInk()
         guard let store, active != nil || !pendingFiles.isEmpty || !queue.isEmpty || !waitingPositions.isEmpty || positionWrite != nil else { return }
         let current = active?.id
         var identifier = UIBackgroundTaskIdentifier.invalid
@@ -1258,7 +1448,8 @@ final class LibraryModel: ObservableObject {
     }
     @discardableResult private func publishFile(_ id: UUID, in store: NotebookStore, announceFailure:Bool = true) async -> String? {
         do {
-            try await store.saveWorkingFile(id)
+            let changed = try await store.saveWorkingFileReceivingInk(id)
+            notifyIncomingInk(changed,document:id,in:store)
             if self.store === store, pendingFiles.contains(id) { pendingFiles.remove(id) }
             return nil
         } catch {
@@ -1366,7 +1557,7 @@ final class LibraryModel: ObservableObject {
                 validatedPeers:peer.map { [$0] } ?? [])
             await publishFile(note.id,in:store)
             if let peer { await publishFile(peer.id,in:store) }
-            if peer != nil { catalog = try await store.fileCatalog(in:filesDirectory) }
+            if peer != nil { catalog = try await store.fileCatalog(in:filesDirectory,includingExternal:true) }
             if let playing = audioPlayback.clip, stamp == nil,
                !(try await store.audioClips(in:note.id)).contains(where:{ $0.id == playing.id }) { audioPlayback.stop() }
             let updated = result.notebook
@@ -1445,7 +1636,7 @@ final class LibraryModel: ObservableObject {
     }
 
     func recoverVersion(_ version:NotebookVersion,document:UUID) async throws -> UUID {
-        guard let store,!working,let entry = catalog.entries.first(where:{ $0.id == document && !$0.trashed }) else { throw NoteError.invalid(String(localized: "笔记本当前不可用")) }
+        guard let store,let filesDirectory,!working,let entry = catalog.entries.first(where:{ $0.id == document && !$0.trashed }) else { throw NoteError.invalid(String(localized: "笔记本当前不可用")) }
         working = true
         defer { working = false }
         let copy = try await withPDFPasswords {
@@ -1454,7 +1645,8 @@ final class LibraryModel: ObservableObject {
                 return try PDFSource.pages(file)
             }
         }
-        catalog = try await store.fileCatalog(in:filesDirectory)
+        _ = try await store.createWorkingFile(copy.id,in:filesDirectory)
+        catalog = try await store.fileCatalog(in:filesDirectory,includingExternal:true)
         return copy.id
     }
 
