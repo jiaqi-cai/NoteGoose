@@ -396,3 +396,4 @@
 "缺少 ZIP 路径" = "The ZIP path is missing.";
 "ZIP 包含重复路径" = "The ZIP contains a duplicate path.";
 "无法写入 ZIP 文件" = "Couldn’t write a file from the ZIP archive.";
+"文件中的版本已改变，本机编辑仍保留。图片、录音、链接或其他对象在两端都改过时，请一次只在一台设备上编辑；可从「文件」重开以查看外部版本。" = "The file changed and the local edits are still kept. If images, audio, links or other objects changed on both iPads, edit on one iPad at a time. Reopen from Files to see the other version.";

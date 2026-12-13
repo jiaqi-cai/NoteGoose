@@ -16,9 +16,12 @@ struct DocumentValidation {
     private var owners = [UUID:Owner]()
     private let pages:Set<UUID>
     private let images:[String:ImageResource]
+    private let requireImageResources:Bool
 
-    init(_ note:Notebook, images:[String:ImageResource], detachedPages:() throws -> Set<UUID> = { [] }) throws {
+    init(_ note:Notebook, images:[String:ImageResource], requireImageResources:Bool = true,
+         detachedPages:() throws -> Set<UUID> = { [] }) throws {
         self.images = images
+        self.requireImageResources = requireImageResources
         pages = Set(note.pages.map(\.id))
         guard !note.title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,!note.title.contains("\0"),
               !pages.isEmpty,pages.count == note.pages.count else { throw NativePackage.invalid }
@@ -80,7 +83,9 @@ struct DocumentValidation {
                 throw NativePackage.invalid
             }
         case .image(let image):
-            guard images[image.resource.hash] == image.resource else { throw NativePackage.invalid }
+            if requireImageResources {
+                guard images[image.resource.hash] == image.resource else { throw NativePackage.invalid }
+            }
             try Self.validateImage(image,in:bounds)
         }
     }

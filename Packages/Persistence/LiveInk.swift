@@ -224,18 +224,17 @@ extension NotebookStore {
         let version = try Self.readSelectedFile(url) { source -> CloudVersion in
             let state = try NotebookFilePackage.read(source)
             guard state.manifest.document.id == id, state.manifest.fileWriter != nil,
-                  state.manifest.audio == nil, state.manifest.cues == nil,
-                  state.manifest.entries.allSatisfy({ $0.kind == .pdf || $0.kind == .page }) else { throw NativePackage.invalid }
+                  state.manifest.entries.allSatisfy({ $0.kind == .pdf || $0.kind == .page || $0.kind == .image || $0.kind == .audio }) else { throw NativePackage.invalid }
             try NotebookFilePackage.verifyObjects(state,in:source)
             let entries = state.manifest.entries.filter { $0.kind == .page }
             let note = state.manifest.document
             guard entries.map(\.key) == note.pages.map({ $0.id.uuidString }) else { throw NativePackage.invalid }
             let dir = try NotebookFilePackage.objects(source)
-            var validator = try DocumentValidation(note,images:[:])
+            var validator = try DocumentValidation(note,images:[:],requireImageResources:false)
             var rows = [UUID:CommittedPage]()
             for (page,entry) in zip(note.pages,entries) {
                 let row = try readPage(entry,directory:dir)
-                guard row.page == page,Self.supportsLiveInk(row),state.manifest.supportsColors(of:row),
+                guard row.page == page,state.manifest.supportsColors(of:row),
                       state.manifest.version >= 2 || !row.hasRotatedObjects else { throw NativePackage.invalid }
                 try validator.validate(row)
                 rows[page.id] = row
@@ -279,9 +278,22 @@ extension NotebookStore {
         return updated.isEmpty ? nil : try encodeClock(updated)
     }
 
-    private static func supportsLiveInk(_ page:CommittedPage) -> Bool {
-        page.layerOrder.isEmpty && page.lockedRefs == nil && page.images.isEmpty &&
-        page.strokes.allSatisfy { $0.link == nil }
+    /// Only the ink may differ between two branches. Images, audio, linked
+    /// objects, text, shapes, layers and locks must be identical; they are then
+    /// carried through unchanged while the stroke registers merge.
+    static func sameNonInk(_ a:CommittedPage, _ b:CommittedPage) -> Bool {
+        a.page == b.page && a.textBoxes == b.textBoxes && a.shapes == b.shapes &&
+        a.images == b.images && a.layerOrder == b.layerOrder && a.lockedRefs == b.lockedRefs
+    }
+
+    func sameAudio(_ note:Notebook, _ manifest:NativePackage.Manifest) throws -> Bool {
+        let clips = try audioClips(in:note.id)
+        let cues = try clips.flatMap { try audioCues(for:$0.id) }
+        let stored = manifest.audio ?? [], storedCues = manifest.cues ?? []
+        guard clips.count == stored.count, cues.count == storedCues.count else { return false }
+        func ordered<T>(_ values:[T], _ id:(T)->UUID) -> [T] { values.sorted { id($0).uuidString < id($1).uuidString } }
+        return ordered(clips,{ $0.id }) == ordered(stored,{ $0.id }) &&
+               ordered(cues,{ $0.id }) == ordered(storedCues,{ $0.id })
     }
 
     func reconcileCloud(_ id:UUID, at url:URL, binding:FileLink, opening:Bool = false,
@@ -351,9 +363,9 @@ extension NotebookStore {
         let manifest = disk.manifest, local = try revision(id)
         let note = try notebook(id)
         guard note == manifest.document, manifest.fileWriter != nil,
-              manifest.audio == nil, manifest.cues == nil, try audioClips(in:id).isEmpty,
-              try tags(for:id) == (manifest.tags ?? []), local >= binding.revision,
-              manifest.entries.allSatisfy({ $0.kind == .page || $0.kind == .pdf }) else { return nil }
+              try sameAudio(note,manifest), try tags(for:id) == (manifest.tags ?? []),
+              local >= binding.revision,
+              manifest.entries.allSatisfy({ $0.kind == .page || $0.kind == .pdf || $0.kind == .image || $0.kind == .audio }) else { return nil }
         var hashes = Set(note.pages.compactMap(note.hash(for:)))
         if let source = note.sourceHash { hashes.insert(source) }
         guard hashes == Set(manifest.entries.filter { $0.kind == .pdf }.map(\.key)) else { return nil }
@@ -371,11 +383,12 @@ extension NotebookStore {
         if let peer {
             let source = peer.state.manifest
             guard source.document == note,source.tags == manifest.tags,
+                  try sameAudio(note,source),
                   Set(source.entries.filter { $0.kind == .pdf }.map(\.key)) == hashes else { throw NativePackage.invalid }
         }
         let diskHasClock = manifest.pageInkClocks != nil || manifest.inkClock != nil
         let peerHasClock = peer.map { $0.state.manifest.pageInkClocks != nil || $0.state.manifest.inkClock != nil } ?? false
-        var validation = try DocumentValidation(note,images:[:])
+        var validation = try DocumentValidation(note,images:[:],requireImageResources:false)
         var combined = InkClock(), updates = [CommittedPage](), changed = Set<UUID>()
         var replace = [(CommittedPage,CommittedPage)](), preserve = false, received = 0
         var oldLocal = [UUID](), oldRemote = [UUID](), common = 0
@@ -383,7 +396,7 @@ extension NotebookStore {
                      (same && peer != nil && !peerHasClock && binding.inkClock == nil) ||
                      !remoteComplete || !peerComplete
         let legacyRevision = peer?.state.manifest.revision ?? manifest.revision
-        var diskCheck = try DocumentValidation(note,images:[:])
+        var diskCheck = try DocumentValidation(note,images:[:],requireImageResources:false)
         // On the common path only load pages touched by this batch of local
         // addStroke commands. A structural change still goes to the full writer.
         var touched:Set<String>?
@@ -401,8 +414,7 @@ extension NotebookStore {
             if let touched,!touched.contains(entry.key) { continue }
             let here = try committedPage(page)
             let there = try readPage(entry,directory:directory)
-            guard here.page == there.page, Self.supportsLiveInk(here),Self.supportsLiveInk(there),
-                  here.textBoxes == there.textBoxes,here.shapes == there.shapes,
+            guard Self.sameNonInk(here,there),
                   manifest.supportsColors(of:there), manifest.version >= 2 || !there.hasRotatedObjects else { return nil }
             try diskCheck.validate(there)
             let diskValues = try values(there.strokes,prior:remote[page.id],local:false)
@@ -425,7 +437,9 @@ extension NotebookStore {
             }
             let rows = localValues.rows
             if !localValues.clock.isEmpty { combined[page.id] = localValues.clock }
-            let result = CommittedPage(page:page,strokes:rows,textBoxes:here.textBoxes,shapes:here.shapes)
+            let result = CommittedPage(page:page,strokes:rows,textBoxes:here.textBoxes,
+                                       images:here.images,shapes:here.shapes,
+                                       layerOrder:here.layerOrder,lockedRefs:here.lockedRefs ?? [])
             guard manifest.version >= 2 || !result.hasRotatedObjects else { return nil }
             try validation.validate(result)
             if result != here {
@@ -500,8 +514,8 @@ extension NotebookStore {
         }
         let publication:NotebookFilePackage.State
         if !updates.isEmpty || (combined != remote && (diskHasClock || local != binding.revision || peer != nil)) {
-            publication = try NotebookFilePackage.update(disk,at:file,pages:updates,revision:revision,cues:nil,
-                                                         writer:UUID(),position:manifest.readingPosition,
+            publication = try NotebookFilePackage.update(disk,at:file,pages:updates,revision:revision,
+                                                         cues:manifest.cues,writer:UUID(),position:manifest.readingPosition,
                                                          pageInkClocks:archive.pages)
         } else { publication = disk }
         return (InkReceipt(publication:publication,changed:changed),archive,revision)

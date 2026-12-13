@@ -19,15 +19,14 @@ extension NotebookStore {
                     file:URL, publishing:Bool) throws -> InkReceipt? {
         let manifest = remote.manifest
         guard local >= baseline, manifest.revision >= baseline,
-              local == baseline || publishing, manifest.fileWriter != nil,
-              manifest.audio == nil, manifest.cues == nil else { return nil }
+              local == baseline || publishing, manifest.fileWriter != nil else { return nil }
         try NotebookFilePackage.verifyObjects(remote,in:file)
         let objects = try NotebookFilePackage.objects(file)
         let entries = manifest.entries.filter { $0.kind == .page }
         let note = try notebook(id)
         guard note == manifest.document, entries.map(\.key) == note.pages.map({ $0.id.uuidString }),
-              manifest.entries.allSatisfy({ $0.kind == .page || $0.kind == .pdf }),
-              try tags(for:id) == (manifest.tags ?? []), try audioClips(in:id).isEmpty else { return nil }
+              manifest.entries.allSatisfy({ $0.kind == .page || $0.kind == .pdf || $0.kind == .image || $0.kind == .audio }),
+              try tags(for:id) == (manifest.tags ?? []), try sameAudio(note,manifest) else { return nil }
         var pdfs = Set(note.pages.compactMap(note.hash(for:)))
         if let hash = note.sourceHash { pdfs.insert(hash) }
         guard pdfs == Set(manifest.entries.filter { $0.kind == .pdf }.map(\.key)) else { return nil }
@@ -45,7 +44,7 @@ extension NotebookStore {
             operations.enumerated().allSatisfy { $0.element.0 == baseline + $0.offset + 1 }
         guard appendOnly || local == manifest.revision else { return nil }
         var pending = Set(appendOnly ? operations.map { $0.1 } : [])
-        var validation = try DocumentValidation(note,images:[:])
+        var validation = try DocumentValidation(note,images:[:],requireImageResources:false)
         var additions = [UUID:[Stroke]](), outgoing = [UUID:[Stroke]]()
         var remoteCount = 0
         for (entry,page) in zip(entries,note.pages) {
@@ -60,9 +59,7 @@ extension NotebookStore {
             }
             let incoming = try decoder.decode(CommittedPage.self,from:data)
             let here = try committedPage(page)
-            guard incoming.page == page, incoming.shapes == here.shapes, incoming.textBoxes == here.textBoxes,
-                  incoming.images.isEmpty, here.images.isEmpty, incoming.lockedRefs == here.lockedRefs,
-                  incoming.layerOrder == here.layerOrder, manifest.supportsColors(of:incoming),
+            guard Self.sameNonInk(incoming,here), manifest.supportsColors(of:incoming),
                   manifest.version >= 2 || !incoming.hasRotatedObjects,
                   manifest.version >= 5 || incoming.objectLinks.isEmpty else { return nil }
             try validation.validate(incoming)
@@ -70,7 +67,7 @@ extension NotebookStore {
                 for stroke in here.strokes where pending.remove(stroke.id.uuidString) != nil { remoteCount += 1 }
                 continue
             }
-            guard appendOnly, incoming.layerOrder.isEmpty else { return nil }
+            guard appendOnly else { return nil }
             let original = here.strokes.prefix { !pending.contains($0.id.uuidString) }
             let tail = Array(here.strokes.dropFirst(original.count))
             guard incoming.strokes.starts(with:original),
@@ -137,8 +134,8 @@ extension NotebookStore {
                 // A merge introduces ink that is not yet committed locally.
                 // Never let the previous writer's interrupted-save shortcut
                 // acknowledge this publication by revision alone.
-                result = try NotebookFilePackage.update(remote,at:file,pages:pages,revision:mergedRevision,cues:nil,
-                                                        writer:UUID(),position:readingPosition(for:note))
+                result = try NotebookFilePackage.update(remote,at:file,pages:pages,revision:mergedRevision,
+                                                        cues:manifest.cues,writer:UUID(),position:readingPosition(for:note))
             }
             return InkReceipt(publication:result,changed:Set(additions.keys))
         }

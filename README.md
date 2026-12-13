@@ -85,7 +85,7 @@ The current source merges new handwriting from both iPads. A stroke appears on t
 
 If one iPad erases a whole stroke while the other moves or recolors it, the erasure wins. Competing edits to the same stroke produce one complete result. On the iPad that merged the changes, look in **Version History** for a snapshot called **Ink before sync**. For changes to page order, layers, linked objects, pictures or recordings, work on one iPad at a time and let iCloud finish syncing before switching.
 
-Automatic ink merging applies to pages without images or linked objects and to notebooks without recordings. If one of those features is present, the app keeps both versions and tells you to edit on one iPad at a time. It never silently replaces the other version.
+Automatic ink merging also covers pages with images, audio, linked objects, layers and locks when those parts are identical on both iPads. If they differ, the app keeps both versions and tells you to edit on one iPad at a time. It never silently replaces the other version.
 
 ## Sharing and backups
 

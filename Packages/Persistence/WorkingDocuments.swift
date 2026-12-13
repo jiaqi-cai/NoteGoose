@@ -330,7 +330,7 @@ extension NotebookStore {
                         || !((try? audioClips(in:id)) ?? []).isEmpty
                 } ?? false
                 throw NoteError.invalid(limited
-                    ? "文件中的版本已改变，本机编辑仍保留。含图片、录音或链接的笔记请一次只在一台设备上编辑；可从「文件」重开以查看外部版本。"
+                    ? "文件中的版本已改变，本机编辑仍保留。图片、录音、链接或其他对象在两端都改过时，请一次只在一台设备上编辑；可从「文件」重开以查看外部版本。"
                     : "文件中的版本已改变，本机编辑仍保留。请从「文件」重开以查看外部版本。")
             }
             let state: NotebookFilePackage.State
