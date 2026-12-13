@@ -134,11 +134,39 @@ public struct FolderBackup: Sendable {
             state.completed = now; state.pending = nil; state.failure = nil; state.lastFile = job.filename
             try save(state)
             try? cleanStaging()
+            prune(in:folder,keeping:job.filename)
             return job.filename
         } catch {
             state.failure = error.localizedDescription
             try save(state)
             throw error
+        }
+    }
+
+    /// Keep a bounded history. Only app-created names are candidates, and the
+    /// just-published file is never removed. A pruning failure never turns a
+    /// successful backup into a failure.
+    private static let retention = 7
+    private func prune(in folder:URL, keeping current:String) {
+        let fm = FileManager.default
+        let keys:Set<URLResourceKey> = [.isRegularFileKey,.isSymbolicLinkKey,.contentModificationDateKey]
+        guard let files = try? fm.contentsOfDirectory(at:folder,includingPropertiesForKeys:Array(keys),options:[.skipsHiddenFiles]) else { return }
+        let pattern = try? NSRegularExpression(pattern:#"^NoteGoose-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9A-Fa-f]{8}\.ngbackup$"#)
+        let candidates = files.compactMap { url -> (URL,Date)? in
+            guard url.lastPathComponent != current,
+                  let pattern, pattern.firstMatch(in:url.lastPathComponent,
+                                                  range:NSRange(url.lastPathComponent.startIndex...,in:url.lastPathComponent)) != nil,
+                  NotebookFileKind.resolve(url.pathExtension) == .backup,
+                  let values = try? url.resourceValues(forKeys:keys),
+                  values.isRegularFile == true, values.isSymbolicLink != true else { return nil }
+            return (url, values.contentModificationDate ?? .distantPast)
+        }.sorted { $0.1 > $1.1 }
+        for (url,_) in candidates.dropFirst(max(0,Self.retention-1)) {
+            var error:NSError?
+            NSFileCoordinator().coordinate(writingItemAt:url,options:.forDeleting,error:&error) { target in
+                try? fm.removeItem(at:target)
+            }
+            _ = error
         }
     }
 

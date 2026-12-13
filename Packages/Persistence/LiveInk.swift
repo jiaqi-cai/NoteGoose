@@ -9,7 +9,7 @@ import NativeDocumentReader
 // One register per original stroke. A partial erasure replaces the complete
 // family of fragments in that register. A whole erasure leaves a tombstone.
 // The file revision is never used to choose between competing stroke values.
-private struct InkStamp: Codable, Equatable, Sendable {
+struct InkStamp: Codable, Equatable, Sendable {
     var position: Int
     var generation: Int
     var hash: Data
@@ -35,12 +35,22 @@ private struct InkStamp: Codable, Equatable, Sendable {
     }
 }
 
-private typealias PageClock = [UUID:InkStamp]
-private typealias InkClock = [UUID:PageClock]
+typealias PageClock = [UUID:InkStamp]
+typealias InkClock = [UUID:PageClock]
 
 struct CloudVersion {
     let state:NotebookFilePackage.State
     let rows:[UUID:CommittedPage]
+    /// Per-page clock blobs, or nil when the file only has the v0.2 single blob.
+    let clocks:[String:Data]?
+    let clockComplete:Bool
+}
+
+/// A decoded clock is split per page for publication. The private binding keeps
+/// one compact envelope; the package stores one immutable object per page.
+struct ClockArchive {
+    let pages:[String:Data]
+    let binding:Data?
 }
 
 private func rootID(_ stroke:Stroke) -> UUID { stroke.fragmentOf ?? stroke.id }
@@ -137,13 +147,72 @@ extension NotebookStore {
         return result
     }
 
-    private func decodeClock(_ bytes:Data?,note:Notebook) throws -> InkClock {
+    private static let clockMagic = Data("NGCLK2\u{0}".utf8)
+
+    private func decodeClockPages(_ pages:[String:Data], note:Notebook) throws -> InkClock {
+        var clock = InkClock()
+        let ids = Set(note.pages.map(\.id))
+        for (key,data) in pages {
+            guard let id = UUID(uuidString:key), ids.contains(id), !data.isEmpty,
+                  data.count <= NativePackage.maxPage else { throw NativePackage.invalid }
+            let stamps = try decoder.decode(PageClock.self, from:data)
+            guard stamps.values.allSatisfy({ $0.valid() }) else { throw NativePackage.invalid }
+            clock[id] = stamps
+        }
+        return clock
+    }
+
+    func decodeClock(_ bytes:Data?, note:Notebook) throws -> InkClock {
         guard let bytes else { return [:] }
-        guard bytes.count <= 8*1024*1024 else { throw NativePackage.invalid }
+        if bytes.starts(with:Self.clockMagic) {
+            let body = Data(bytes.dropFirst(Self.clockMagic.count))
+            // The private binding is not the package manifest; it may be larger
+            // than 16 MiB for a very large notebook. Each page object is still
+            // bounded when it is written to the package.
+            guard body.count <= NativePackage.maxPage else { throw NativePackage.invalid }
+            return try decodeClockPages(try decoder.decode([String:Data].self,from:body),note:note)
+        }
+        // v0.2 stored the whole clock as one binary-plist dictionary.
+        guard bytes.count <= NativePackage.maxPage else { throw NativePackage.invalid }
         let clock = try decoder.decode(InkClock.self,from:bytes)
         guard Set(clock.keys).isSubset(of:Set(note.pages.map(\.id))),
               clock.values.allSatisfy({ $0.values.allSatisfy { $0.valid() } }) else { throw NativePackage.invalid }
         return clock
+    }
+
+    func encodeClock(_ clock:InkClock) throws -> ClockArchive {
+        var pages = [String:Data]()
+        for (page,stamps) in clock {
+            let data = try encoder.encode(stamps)
+            guard data.count <= NativePackage.maxPage else { throw NativePackage.invalid }
+            pages[page.uuidString] = data
+        }
+        guard !pages.isEmpty else { return ClockArchive(pages:[:],binding:nil) }
+        let binding = Self.clockMagic + (try encoder.encode(pages))
+        return ClockArchive(pages:pages,binding:binding)
+    }
+
+    /// Decode a manifest clock from per-page objects or the v0.2 single blob.
+    /// `complete` is false when a referenced object is missing or corrupt; the
+    /// caller then treats the note as having no merge history instead of
+    /// publishing a potentially incorrect merge.
+    private func decodeManifestClock(_ manifest:NativePackage.Manifest, clocks:[String:Data]?,
+                                     in folder:URL?, note:Notebook) throws -> (InkClock,Bool) {
+        if manifest.pageInkClocks != nil {
+            let blobs = clocks ?? folder.flatMap { try? NotebookFilePackage.readClocks(manifest,in:$0) }
+            guard let blobs else { return ([:],false) }
+            do { return (try decodeClockPages(blobs,note:note),true) }
+            catch { return ([:],false) }
+        }
+        return (try decodeClock(manifest.inkClock,note:note),true)
+    }
+
+    /// Build the private binding envelope for an opened file. A failure to read
+    /// clock objects returns nil, preserving normal reading and conflict safety.
+    func bindingClock(for manifest:NativePackage.Manifest, in folder:URL?) throws -> Data? {
+        guard manifest.pageInkClocks != nil else { return manifest.inkClock }
+        guard let folder, let clocks = try? NotebookFilePackage.readClocks(manifest,in:folder) else { return nil }
+        return try encodeClock(try decodeClockPages(clocks,note:manifest.document)).binding
     }
 
     // A system conflict may never become the current item. Inspect it under a
@@ -172,7 +241,9 @@ extension NotebookStore {
                 rows[page.id] = row
             }
             guard try NotebookFilePackage.verifiedDigest(source) == state.digest else { throw NativePackage.invalid }
-            return CloudVersion(state:state,rows:rows)
+            let clocks = try? NotebookFilePackage.readClocks(state.manifest,in:source)
+            return CloudVersion(state:state,rows:rows,clocks:clocks,
+                                clockComplete:state.manifest.pageInkClocks == nil || clocks != nil)
         }
         guard let result = try reconcileCloud(id,at:target,binding:binding,peer:version) else { throw NativePackage.invalid }
         return result
@@ -195,7 +266,7 @@ extension NotebookStore {
         return pages
     }
 
-    func clockForFullSave(_ snapshot:DocumentSnapshot, from old:NotebookFilePackage.State, link:FileLink) throws -> Data? {
+    func clockForFullSave(_ snapshot:DocumentSnapshot, from old:NotebookFilePackage.State, link:FileLink) throws -> ClockArchive? {
         guard link.external == true,old.manifest.document.id == snapshot.document.id,
               let bytes = link.inkClock ?? old.manifest.inkClock else { return nil }
         let clock = try decodeClock(bytes,note:old.manifest.document)
@@ -205,7 +276,7 @@ extension NotebookStore {
             let next = try values(page.strokes,prior:prior,local:true)
             updated[page.page.id] = next.clock
         }
-        return updated.isEmpty ? nil : try encoder.encode(updated)
+        return updated.isEmpty ? nil : try encodeClock(updated)
     }
 
     private static func supportsLiveInk(_ page:CommittedPage) -> Bool {
@@ -243,7 +314,7 @@ extension NotebookStore {
             }
             let state = try NotebookFilePackage.read(actual)
             guard state.manifest.document.id == id else { return nil }
-            let receipt = try db.transaction { () -> (InkReceipt,Data?,Int)? in
+            let receipt = try db.transaction { () -> (InkReceipt,ClockArchive,Int)? in
                 try mergeCloud(id,at:actual,binding:current,disk:state,peer:peer)
             }
             guard let (result,clock,rev) = receipt else { return nil }
@@ -253,7 +324,7 @@ extension NotebookStore {
             let expired = state.digest == current.digest ? current.retired ?? [] : []
             let retired = replaced.isEmpty ? expired : replaced
             try bind(id,at:url,writer:current.writer,digest:written.digest,revision:rev,fileDocumentID:id,
-                     fileRevision:written.manifest.revision,retired:retired.isEmpty ? nil : retired,external:true,inkClock:clock)
+                     fileRevision:written.manifest.revision,retired:retired.isEmpty ? nil : retired,external:true,inkClock:clock.binding)
             if !replaced.isEmpty { NotebookFilePackage.retire(expired,after:written,in:actual) }
             return result.changed
         }
@@ -276,7 +347,7 @@ extension NotebookStore {
     }
 
     private func mergeCloud(_ id:UUID, at file:URL, binding:FileLink, disk:NotebookFilePackage.State,
-                            peer:CloudVersion?) throws -> (InkReceipt,Data?,Int)? {
+                            peer:CloudVersion?) throws -> (InkReceipt,ClockArchive,Int)? {
         let manifest = disk.manifest, local = try revision(id)
         let note = try notebook(id)
         guard note == manifest.document, manifest.fileWriter != nil,
@@ -291,26 +362,32 @@ extension NotebookStore {
         try NotebookFilePackage.verifyObjects(disk,in:file)
         let directory = try NotebookFilePackage.objects(file)
         let prior = try decodeClock(binding.inkClock,note:note)
-        let remote = try decodeClock(manifest.inkClock,note:note)
+        let (remote,remoteComplete) = try decodeManifestClock(manifest,clocks:nil,in:file,note:note)
         let same = binding.digest == disk.digest
-        let other = try decodeClock(peer?.state.manifest.inkClock,note:note)
+        var other = InkClock(), peerComplete = true
+        if let peer {
+            (other,peerComplete) = try decodeManifestClock(peer.state.manifest,clocks:peer.clocks,in:nil,note:note)
+        }
         if let peer {
             let source = peer.state.manifest
             guard source.document == note,source.tags == manifest.tags,
                   Set(source.entries.filter { $0.kind == .pdf }.map(\.key)) == hashes else { throw NativePackage.invalid }
         }
+        let diskHasClock = manifest.pageInkClocks != nil || manifest.inkClock != nil
+        let peerHasClock = peer.map { $0.state.manifest.pageInkClocks != nil || $0.state.manifest.inkClock != nil } ?? false
         var validation = try DocumentValidation(note,images:[:])
         var combined = InkClock(), updates = [CommittedPage](), changed = Set<UUID>()
         var replace = [(CommittedPage,CommittedPage)](), preserve = false, received = 0
         var oldLocal = [UUID](), oldRemote = [UUID](), common = 0
-        let legacy = (!same && manifest.inkClock == nil && binding.inkClock == nil) ||
-                     (same && peer != nil && peer?.state.manifest.inkClock == nil && binding.inkClock == nil)
+        let legacy = (!same && !diskHasClock && binding.inkClock == nil) ||
+                     (same && peer != nil && !peerHasClock && binding.inkClock == nil) ||
+                     !remoteComplete || !peerComplete
         let legacyRevision = peer?.state.manifest.revision ?? manifest.revision
         var diskCheck = try DocumentValidation(note,images:[:])
         // On the common path only load pages touched by this batch of local
         // addStroke commands. A structural change still goes to the full writer.
         var touched:Set<String>?
-        if same,peer == nil,local > binding.revision,manifest.inkClock != nil {
+        if same,peer == nil,local > binding.revision,diskHasClock {
             let ids = try db.query("""
                 SELECT s.page FROM operations o JOIN strokes s ON s.id=o.target
                 WHERE o.doc=? AND o.revision>? AND o.command='addStroke'
@@ -381,8 +458,8 @@ extension NotebookStore {
                 guard try db.query("SELECT 1 FROM stroke_order WHERE stroke=?",[.text(stroke.uuidString)],read:{_ in true}).isEmpty else { return nil }
             }
         }
-        let bytes = try encoder.encode(combined)
-        guard bytes.count <= 8*1024*1024, local < Int.max-received else { throw NativePackage.invalid }
+        let archive = try encodeClock(combined)
+        guard local < Int.max-received else { throw NativePackage.invalid }
         let revision = max(local+received,manifest.revision,peer?.state.manifest.revision ?? 0)
         func remember(_ pages:[String], at revision:Int) throws {
             // Multiple provider notifications for one conflict must not
@@ -422,11 +499,12 @@ extension NotebookStore {
             throw NoteError.invalid("文稿在打开期间改变，请重新打开")
         }
         let publication:NotebookFilePackage.State
-        if !updates.isEmpty || (combined != remote && (manifest.inkClock != nil || local != binding.revision || peer != nil)) {
+        if !updates.isEmpty || (combined != remote && (diskHasClock || local != binding.revision || peer != nil)) {
             publication = try NotebookFilePackage.update(disk,at:file,pages:updates,revision:revision,cues:nil,
-                                                         writer:UUID(),position:manifest.readingPosition,inkClock:bytes)
+                                                         writer:UUID(),position:manifest.readingPosition,
+                                                         pageInkClocks:archive.pages)
         } else { publication = disk }
-        return (InkReceipt(publication:publication,changed:changed),bytes,revision)
+        return (InkReceipt(publication:publication,changed:changed),archive,revision)
     }
 
     private func installInk(_ before:CommittedPage,_ after:CommittedPage) throws {

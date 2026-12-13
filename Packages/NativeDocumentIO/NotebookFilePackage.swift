@@ -140,7 +140,8 @@ extension NotebookFilePackage {
     }
 
     package static func write(_ snapshot: DocumentSnapshot, at folder: URL, replacing old: State?, writer: UUID,
-                              position: ReadingPosition?, pdf: (String)->URL, image: (String)->URL, audio: @escaping (String)->URL, inkClock:Data? = nil) throws -> State {
+                              position: ReadingPosition?, pdf: (String)->URL, image: (String)->URL, audio: @escaping (String)->URL,
+                              pageInkClocks:[String:Data]? = nil) throws -> State {
         if old == nil {
             guard !fm.fileExists(atPath:folder.appendingPathComponent(index).path) else { throw NativePackage.invalid }
             try fm.createDirectory(at:folder.appendingPathComponent("Objects"),withIntermediateDirectories:true)
@@ -149,7 +150,14 @@ extension NotebookFilePackage {
         if let old { try verifyObjects(old,in:folder) }
         return try NativePackage.withRecords(snapshot,pdf:pdf,image:image,audio:audio) { bytes,entries,files in
             var manifest = try NativePackage.validateManifest(bytes).0
-            manifest.inkClock = inkClock
+            if let pageInkClocks, !pageInkClocks.isEmpty {
+                manifest.pageInkClocks = try writeClocks(pageInkClocks,in:blobs)
+                manifest.inkClock = nil
+                manifest.version = max(manifest.version,NativePackage.pageClockVersion)
+            } else {
+                manifest.pageInkClocks = nil
+                manifest.inkClock = nil
+            }
             manifest.fileWriter = writer; manifest.readingPosition = position
             for (entry,file) in zip(entries,files) {
                 let target = blobs.appendingPathComponent(entry.sha256)
@@ -163,10 +171,52 @@ extension NotebookFilePackage {
         }
     }
 
+    /// Write one immutable clock object per page. The manifest only points at
+    /// their hashes, so its 16 MiB limit no longer grows with every stroke.
+    private static func writeClocks(_ clocks:[String:Data], in blobs:URL) throws -> [String:NativePackage.ClockEntry] {
+        var refs = [String:NativePackage.ClockEntry]()
+        for (page,data) in clocks {
+            guard UUID(uuidString:page)?.uuidString == page, !data.isEmpty, data.count <= NativePackage.maxPage else {
+                throw NativePackage.invalid
+            }
+            let hash = SHA256.hash(data:data).map { String(format:"%02x",$0) }.joined()
+            let entry = NativePackage.ClockEntry(sha256:hash,size:data.count)
+            let target = blobs.appendingPathComponent(hash)
+            if fm.fileExists(atPath:target.path) {
+                guard try size(target) == entry.size else { throw NativePackage.invalid }
+            } else {
+                try NativePackage.publish(to:target,syncParent:false) { try $0.write(contentsOf:data) }
+            }
+            refs[page] = entry
+        }
+        return refs
+    }
+
+    /// Clock objects are merge metadata, not visible document content. Missing
+    /// or corrupt clocks must not make an otherwise readable notebook fail to
+    /// open; callers treat nil as "no verified merge history".
+    package static func readClocks(_ manifest:NativePackage.Manifest, in folder:URL) throws -> [String:Data]? {
+        guard let refs = manifest.pageInkClocks else { return nil }
+        let blobs = try objects(folder)
+        var result = [String:Data]()
+        for (page,entry) in refs {
+            let target = blobs.appendingPathComponent(entry.sha256)
+            guard try size(target) == entry.size else { throw NativePackage.invalid }
+            let data = try Data(contentsOf:target)
+            guard data.count == entry.size,
+                  SHA256.hash(data:data).map({ String(format:"%02x",$0) }).joined() == entry.sha256 else {
+                throw NativePackage.invalid
+            }
+            result[page] = data
+        }
+        return result
+    }
+
     /// Only valid for ink transactions, which cannot introduce a new media
     /// resource or change page structure. Also handles a reading-anchor-only save.
     package static func update(_ previous: State, at folder: URL, pages: [CommittedPage], revision: Int,
-                               cues: [AudioCue]?, writer: UUID, position: ReadingPosition?, inkClock:Data? = nil) throws -> State {
+                               cues: [AudioCue]?, writer: UUID, position: ReadingPosition?,
+                               pageInkClocks:[String:Data]? = nil, inkClock:Data? = nil) throws -> State {
         let blobs = try objects(folder), encoder = PropertyListEncoder()
         try verifyObjects(previous,in:folder)
         encoder.outputFormat = .binary
@@ -187,7 +237,14 @@ extension NotebookFilePackage {
             }
             manifest.entries[i] = entry
         }
-        if !pages.isEmpty || inkClock != nil { manifest.inkClock = inkClock }
+        if let pageInkClocks {
+            manifest.pageInkClocks = pageInkClocks.isEmpty ? nil : try writeClocks(pageInkClocks,in:blobs)
+            manifest.inkClock = nil
+            if !pageInkClocks.isEmpty { manifest.version = max(manifest.version,NativePackage.pageClockVersion) }
+        } else if !pages.isEmpty || inkClock != nil {
+            manifest.pageInkClocks = nil
+            manifest.inkClock = inkClock
+        }
         manifest.revision = revision; manifest.cues = cues; manifest.fileWriter = writer; manifest.readingPosition = position
         return try publish(manifest,at:folder,replacing:previous)
     }

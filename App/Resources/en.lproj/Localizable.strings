@@ -779,3 +779,6 @@
 "当前笔已改变，请重新选色" = "The pen changed. Choose a color again.";
 
 "同步前的笔迹" = "Ink before sync";
+"自动备份" = "Automatic Backup";
+"最近备份：" = "Latest backup: ";
+"成功备份后只保留最近 7 份，旧备份会自动删除。手动放入备份文件夹的其他文件不受影响。" = "Keep the seven most recent automatic backups. Older app-created backups are deleted. Other files you put in the folder are left alone.";

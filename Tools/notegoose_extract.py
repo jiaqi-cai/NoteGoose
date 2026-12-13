@@ -20,7 +20,7 @@ BLOCK = 1024 * 1024
 MAX_HEADER = 16 * BLOCK
 MAX_PAGE = 128 * BLOCK
 MAX_INT = (1 << 63) - 1
-MAX_VERSION = 13
+MAX_VERSION = 14
 CUSTOM_COLOR_VERSION = 13
 COLOR_FIELDS = {"strokes": "inkColor", "textBoxes": "inkColor", "shapes": "color"}
 INK_PRESETS = {"graphite.v1", "red.v1", "blue.v1", "green.v1", "yellow.v1"}
@@ -326,9 +326,18 @@ def unpack(source, stage, stream):
     # Cloud convergence metadata is an embedded binary plist. Preserve the
     # original manifest bytes, but never give a JSON edit a live writer clock.
     view = header
-    if not backup and "inkClock" in header:
-        check(type(header["inkClock"]) is bytes, "Invalid ink clock")
-        view = {key: value for key, value in header.items() if key != "inkClock"}
+    if not backup and ("inkClock" in header or "pageInkClocks" in header):
+        if "inkClock" in header:
+            check(type(header["inkClock"]) is bytes, "Invalid ink clock")
+        if "pageInkClocks" in header:
+            clocks = header["pageInkClocks"]
+            check(isinstance(clocks, dict) and len(clocks) <= len(header["document"]["pages"]), "Invalid page clocks")
+            for key, ref in clocks.items():
+                identity(key)
+                check(isinstance(ref, dict) and set(ref) == {"sha256", "size"}, "Invalid page clock reference")
+                digest(ref["sha256"])
+                check(integer(ref["size"], 1, MAX_PAGE), "Invalid page clock size")
+        view = {key: value for key, value in header.items() if key not in ("inkClock", "pageInkClocks")}
     write_json(stage / (stem + ".json"), view)
     for entry, name, sha in items:
         path = stage / name

@@ -3,6 +3,27 @@ import CryptoKit
 import DocumentCore
 import Foundation
 
+/// One finished stroke waiting for the database write. The file publication is
+/// separate so a slow provider never keeps later strokes outside SQLite.
+public struct PendingInk: Sendable {
+    public let page: NotePage
+    public let stroke: Stroke
+    public let document: UUID
+    public let stamp: AudioStamp?
+
+    public init(page: NotePage, stroke: Stroke, document: UUID, stamp: AudioStamp?) {
+        self.page = page
+        self.stroke = stroke
+        self.document = document
+        self.stamp = stamp
+    }
+}
+
+public struct InkAppendReport: Sendable, Equatable {
+    public let saved: Int
+    public let audioDropped: Bool
+}
+
 public actor NotebookStore {
     public nonisolated let root: URL
     private var reader: Database?
@@ -540,32 +561,63 @@ public actor NotebookStore {
     /// A live stroke may finish saving after a different window has changed the paper.
     public func append(_ stroke: Stroke, drawnOn captured: NotePage, in document: UUID, time: AudioStamp? = nil) throws {
         try db.transaction {
-            let pageID = Value.text(captured.id.uuidString), owner = Value.text(document.uuidString)
-            guard try db.query("SELECT 1 FROM pages JOIN library USING(doc) WHERE pages.id=? AND doc=? AND trashed=0",
-                               [pageID,owner],read:{ _ in true }).first == true else {
-                throw NoteError.invalid("原页面已搬移或删除。笔迹仍在保存队列中，请先恢复页面。")
-            }
-            let version = try db.query("PRAGMA data_version") { sqlite3_column_int64($0,0) }.first
-            let current: NotePage
-            if let cache = inkPageCache, cache.document == document, cache.page.id == captured.id, cache.dataVersion == version {
-                current = cache.page
-            } else {
-                guard let value = try notebook(document).pages.first(where:{ $0.id == captured.id }),let version else {
-                    throw NoteError.invalid("无法读取笔迹目标页")
+            try appendCaptured(PendingInk(page:captured,stroke:stroke,document:document,stamp:time))
+        }
+    }
+
+    /// Commit a Pencil burst in one database transaction. The caller publishes
+    /// the working file once afterwards; a provider stall cannot leave finished
+    /// strokes only in memory.
+    public func append(_ items:[PendingInk]) throws -> InkAppendReport {
+        try db.transaction {
+            var audioDropped = false
+            for item in items {
+                try db.run("SAVEPOINT pending_ink")
+                do {
+                    try appendCaptured(item)
+                    try db.run("RELEASE pending_ink")
+                } catch AudioLinkError.missing {
+                    try db.run("ROLLBACK TO pending_ink")
+                    try db.run("RELEASE pending_ink")
+                    try appendCaptured(PendingInk(page:item.page,stroke:item.stroke,document:item.document,stamp:nil))
+                    audioDropped = true
+                } catch {
+                    try db.run("ROLLBACK TO pending_ink")
+                    try db.run("RELEASE pending_ink")
+                    throw error
                 }
-                inkPageCache = (document,value,version)
-                current = value
             }
-            guard current.physicalMapping == captured.physicalMapping else { throw NoteError.invalid("笔迹目标页的原始坐标系已改变") }
-            let before = captured.mapping, after = current.mapping
-            if before == after {
-                try insert(stroke,on:current.id,time:time)
-            } else {
-                let angle = Double(after.rotation-before.rotation) * .pi / 180
-                let origin = after.canonical(before.source(Point(0,0)))
-                let turned = try angle == 0 ? stroke : stroke.rotated(by:angle,around:Point(0,0))
-                try insert(turned.translated(by:origin),on:current.id,time:time)
+            return InkAppendReport(saved:items.count,audioDropped:audioDropped)
+        }
+    }
+
+    private func appendCaptured(_ item:PendingInk) throws {
+        let captured = item.page, document = item.document
+        let pageID = Value.text(captured.id.uuidString), owner = Value.text(document.uuidString)
+        guard try db.query("SELECT 1 FROM pages JOIN library USING(doc) WHERE pages.id=? AND doc=? AND trashed=0",
+                           [pageID,owner],read:{ _ in true }).first == true else {
+            throw NoteError.invalid("原页面已搬移或删除。笔迹仍在保存队列中，请先恢复页面。")
+        }
+        let version = try db.query("PRAGMA data_version") { sqlite3_column_int64($0,0) }.first
+        let current: NotePage
+        if let cache = inkPageCache, cache.document == document, cache.page.id == captured.id, cache.dataVersion == version {
+            current = cache.page
+        } else {
+            guard let value = try notebook(document).pages.first(where:{ $0.id == captured.id }),let version else {
+                throw NoteError.invalid("无法读取笔迹目标页")
             }
+            inkPageCache = (document,value,version)
+            current = value
+        }
+        guard current.physicalMapping == captured.physicalMapping else { throw NoteError.invalid("笔迹目标页的原始坐标系已改变") }
+        let before = captured.mapping, after = current.mapping
+        if before == after {
+            try insert(item.stroke,on:current.id,time:item.stamp)
+        } else {
+            let angle = Double(after.rotation-before.rotation) * .pi / 180
+            let origin = after.canonical(before.source(Point(0,0)))
+            let turned = try angle == 0 ? item.stroke : item.stroke.rotated(by:angle,around:Point(0,0))
+            try insert(turned.translated(by:origin),on:current.id,time:item.stamp)
         }
     }
 

@@ -38,7 +38,7 @@ The app is in `.build/Device/Build/Products/Release-iphoneos/NoteGoose.app`. A p
 
 ## Test data integrity
 
-Run `swift test -c release --filter DataIntegrityTests` on an Apple silicon Mac. The [test guide](TESTING.md) lists the cases and explains what they verify. GitHub Actions runs the [same command](.github/workflows/data-integrity.yml) on pushes and pull requests to `main`. Run `python3 -B Tools/check_zip_concurrency.py` separately for the C archive reader.
+Run `swift test -c release --filter DataIntegrityTests` on an Apple silicon Mac. The [test guide](TESTING.md) lists the cases and explains what they verify. GitHub Actions runs the [same command](.github/workflows/data-integrity.yml) on pushes and pull requests to `main`, plus `python3 -B -m unittest discover -s Tools -p 'test_*.py'` for the format tools and localized ZIP messages. Run `python3 -B Tools/check_zip_concurrency.py` separately for the C archive reader.
 
 ## Project layout
 

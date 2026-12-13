@@ -1415,7 +1415,11 @@ final class LibraryModel: ObservableObject {
     }
 
     func flush() async {
-        if let writeTask { await writeTask.value; return }
+        if let writeTask {
+            await writeTask.value
+            if !queue.isEmpty { await flush() }
+            return
+        }
         guard let store, !queue.isEmpty else { return }
         let task = Task { await drainQueue(to: store) }
         writeTask = task
@@ -1424,27 +1428,39 @@ final class LibraryModel: ObservableObject {
 
     private func drainQueue(to store: NotebookStore) async {
         defer { writeTask = nil; if !inkSaveFailed { schedulePeerRefresh() } }
-        do {
-            while let item = queue.first {
-                let page = item.page.id
-                do { try await store.append(item.stroke,drawnOn:item.page,in:item.document,time:item.stamp) }
-                catch AudioLinkError.missing {
-                    // Another window can remove a clip while a Pencil commit is queued.
-                    try await store.append(item.stroke,drawnOn:item.page,in:item.document)
+        while !queue.isEmpty {
+            let batch = queue
+            do {
+                let report = try await store.append(batch.map {
+                    PendingInk(page:$0.page,stroke:$0.stroke,document:$0.document,stamp:$0.stamp)
+                })
+                if report.audioDropped {
                     message = String(localized: "笔迹已保存。原音频或时间位置已改变，这一笔未关联音频。")
                     audioPlayback.stop()
                 }
-                if let note = active, note.pages.contains(where: { $0.id == page }) {
+                // The database now holds the whole batch. Remove the same prefix
+                // before any provider I/O so a crash cannot replay or lose it.
+                let saved = Array(batch.prefix(report.saved))
+                queue.removeFirst(report.saved)
+                unsaved = queue.count
+                var documents = [UUID:UUID]()
+                for item in saved { documents[item.page.id] = item.document }
+                if let note = active, saved.contains(where:{ item in note.pages.contains(where:{ $0.id == item.page.id }) }) {
                     canUndoEdit = true
-                    canRedoEdit = try await store.canRedo(note.id)
+                    canRedoEdit = (try? await store.canRedo(note.id)) ?? canRedoEdit
                 }
-                readerViewport?.reloadInk(on: page)
-                await publishFile(item.document,in:store)
-                queue.removeFirst(); unsaved = queue.count
-                publishWindowEdit(document:item.document,page:page,geometry:false)
+                for page in documents.keys { readerViewport?.reloadInk(on: page) }
+                for document in Set(documents.values) { await publishFile(document,in:store) }
+                for (page,document) in documents {
+                    publishWindowEdit(document:document,page:page,geometry:false)
+                }
                 if inkSaveFailed { inkSaveFailed = false }
+            } catch {
+                inkSaveFailed = true
+                message = String(localized: "保存失败，仍有 \(queue.count) 笔待重试。\n\(error.localizedDescription)")
+                return
             }
-        } catch { inkSaveFailed = true; message = String(localized: "保存失败，仍有 \(queue.count) 笔待重试。\n\(error.localizedDescription)") }
+        }
     }
     @discardableResult private func publishFile(_ id: UUID, in store: NotebookStore, announceFailure:Bool = true) async -> String? {
         do {

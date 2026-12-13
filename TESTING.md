@@ -6,7 +6,7 @@ Run this command from the directory containing `Package.swift` on an Apple silic
 swift test -c release --filter DataIntegrityTests
 ```
 
-Expect **25 XCTest cases with zero failures and zero skips**. Each case creates its own temporary library and generates the documents, images or PDFs it needs. The tests run offline, without a signing identity, simulator, iPad or personal notebooks.
+Expect **29 XCTest cases with zero failures and zero skips**. Each case creates its own temporary library and generates the documents, images or PDFs it needs. The tests run offline, without a signing identity, simulator, iPad or personal notebooks.
 
 ## What the tests check
 
@@ -19,9 +19,9 @@ Expect **25 XCTest cases with zero failures and zero skips**. Each case creates 
 | [Two windows](Tests/DataIntegrity/WindowPublicationTests.swift) | 1 | Reopening a notebook while another session saves its reading position preserves both positions, the ink and a single copy of the notebook. |
 | [Stroke geometry](Tests/DataIntegrity/LiveInkTests.swift) | 2 | The final stroke retains its visible geometry through lift and late input estimates. Dots stay visible. |
 | [Ink merging and recovery](Tests/DataIntegrity/CloudInkMergeTests.swift) | 4 | Two sets of additions survive equal revision numbers. Remote deletion leaves prior undo available. Save and backup preserve erasures and recoverable PDF versions. |
-| [Concurrent edits](Tests/DataIntegrity/LiveInkPeerTests.swift) | 7 | Two independent stores converge after incomplete transfers, moves, color changes, partial and whole erasures, undo, replay and conflicts. |
-
-The merge tests use temporary directories and synthetic notebooks. They simulate delivery in different orders without an iCloud account. To run the 13 handwriting tests alone, use `swift test -c release --filter LiveInkTests`.
+| [Concurrent edits](Tests/DataIntegrity/LiveInkPeerTests.swift) | 9 | Two independent stores converge after incomplete transfers, moves, color changes, partial and whole erasures, undo, replay, conflicts, a 200,000-stroke clock and the legacy v0.2 clock. |
+| [Batch ink commit](Tests/DataIntegrity/BatchInkTests.swift) | 1 | Finished strokes reach SQLite in one transaction before any file publication. A missing audio link is dropped without losing the stroke. |
+| [Backup retention](Tests/DataIntegrity/FolderBackupRetentionTests.swift) | 1 | Nine automatic backups leave seven app-created files. A manually placed backup is never removed. |
 
 ## Concurrent ZIP extraction
 
@@ -33,7 +33,7 @@ python3 -B Tools/check_zip_concurrency.py
 
 The test builds the C library in a temporary directory and calls `ng_unzip` directly. For each of Stored and Deflate, Python first verifies eight distinct 8 MiB payloads and their CRCs. Expect 8/8 serial and 16/16 parallel calls per method, with zero CRC failures and zero incorrect outputs. Each parallel round starts eight workers together and checks the extracted bytes against the original SHA-256 digests in separate directories.
 
-The test also covers mixed archives, cancellation during a write, path traversal, the extraction budget and invalid CRCs. It runs separately from the 25 Swift tests.
+The test also covers mixed archives, cancellation during a write, path traversal, the extraction budget and invalid CRCs. It runs separately from the 29 Swift tests.
 
 ## Scope
 

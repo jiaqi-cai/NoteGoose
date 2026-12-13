@@ -325,9 +325,16 @@ extension NotebookStore {
             let localRevision = try revision(id)
             guard link.accepts(old,localID:id,localRevision:localRevision) else {
                 if let changed = try acceptInk(id,binding:link,file:file,url:url,state:old,publishing:true) { return changed }
-                throw NoteError.invalid("文件中的版本已改变，本机编辑仍保留。请从「文件」重开以查看外部版本。")
+                let limited = (try? snapshot(id)).map { value in
+                    !value.pages.allSatisfy { $0.images.isEmpty && $0.objectLinks.isEmpty && $0.layerOrder.isEmpty && $0.lockedRefs == nil }
+                        || !((try? audioClips(in:id)) ?? []).isEmpty
+                } ?? false
+                throw NoteError.invalid(limited
+                    ? "文件中的版本已改变，本机编辑仍保留。含图片、录音或链接的笔记请一次只在一台设备上编辑；可从「文件」重开以查看外部版本。"
+                    : "文件中的版本已改变，本机编辑仍保留。请从「文件」重开以查看外部版本。")
             }
             let state: NotebookFilePackage.State
+            var clockArchive: ClockArchive?
             if localRevision == link.revision {
                 let filePosition = try positionInUnchangedPackage(id,published:old)
                 if filePosition == old.manifest.readingPosition {
@@ -345,7 +352,8 @@ extension NotebookStore {
                 } else {
                     let snapshot = try snapshot(id)
                     let clock = try clockForFullSave(snapshot,from:old,link:link)
-                    state = try NotebookFilePackage.write(snapshot,at:file,replacing:old,writer:link.writer,position:position,pdf:asset,image:imageURL,audio:audioURL,inkClock:clock)
+                    clockArchive = clock
+                    state = try NotebookFilePackage.write(snapshot,at:file,replacing:old,writer:link.writer,position:position,pdf:asset,image:imageURL,audio:audioURL,pageInkClocks:clock?.pages)
                 }
             }
             if state.digest != link.digest || localRevision != link.revision {
@@ -367,7 +375,7 @@ extension NotebookStore {
                     }
                 }
                 try bind(id,at:url,writer:link.writer,digest:state.digest,revision:localRevision == link.revision ? localRevision : state.manifest.revision,
-                         fileDocumentID:state.manifest.document.id,fileRevision:state.manifest.revision,retired:pending,external:link.external == true,inkClock:state.manifest.inkClock)
+                         fileDocumentID:state.manifest.document.id,fileRevision:state.manifest.revision,retired:pending,external:link.external == true,inkClock:clockArchive?.binding ?? state.manifest.inkClock)
                 NotebookFilePackage.retire(expired,after:state,in:file)
             }
             return []
@@ -485,7 +493,7 @@ extension NotebookStore {
             if location == nil || link.fileDocumentID == nil || external || link.external == true {
                 try bind(id,at:url,writer:link.writer,digest:link.digest,revision:link.revision,
                          fileDocumentID:link.fileDocumentID ?? preferred,fileRevision:link.fileRevision,retired:link.retired,
-                         external:external || (!inHome && link.external == true),inkClock:link.inkClock ?? state.manifest.inkClock)
+                         external:external || (!inHome && link.external == true),inkClock:link.inkClock ?? ((try? bindingClock(for:state.manifest,in:file)) ?? nil))
             }
             return (state,old,local)
         }
@@ -536,7 +544,7 @@ extension NotebookStore {
             } else { try unbind(id) }
         }
         try bind(imported.id,at:url,writer:UUID(),digest:state.digest,revision:state.manifest.revision,
-                 fileDocumentID:state.manifest.document.id,external:external || (!inHome && old?.1.external == true),inkClock:state.manifest.inkClock)
+                 fileDocumentID:state.manifest.document.id,external:external || (!inHome && old?.1.external == true),inkClock:state.manifest.inkClock ?? ((try? bindingClock(for:state.manifest,in:url)) ?? nil))
         if let anchor = state.manifest.readingPosition, anchor.isValid,
            let index = state.manifest.document.pages.firstIndex(where:{ $0.id == anchor.pageID }) {
             let restored = ReadingPosition(pageID:imported.pages[index].id,point:anchor.point,alignment:anchor.alignment,zoom:anchor.zoom)

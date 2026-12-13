@@ -291,3 +291,58 @@ extension LiveInkTests {
         try await verifyPeers(root,doc,one,two,original.pages[0].strokes+[addition])
     }
 }
+
+extension LiveInkTests {
+    func testLargeClockIsSplitPerPageAndRoundTrips() async throws {
+        let root = try NativePackage.directory()
+        defer { try? FileManager.default.removeItem(at:root) }
+        let store = try NotebookStore(root:root)
+        var clock = InkClock()
+        var pages = [NotePage]()
+        for p in 0..<200 {
+            let page = NotePage(mapping:try PageMapping(crop:PageBox(x:0,y:0,width:600,height:800)),sourceIndex:nil)
+            pages.append(page)
+            var register = PageClock()
+            for i in 0..<1000 {
+                register[UUID()] = InkStamp(position:i,generation:0,
+                                            hash:Data(repeating:UInt8((p+i)%251),count:32),parent:nil)
+            }
+            clock[page.id] = register
+        }
+        let archive = try await store.encodeClock(clock)
+        XCTAssertEqual(archive.pages.count,200)
+        XCTAssertGreaterThan(archive.pages.values.reduce(0,{ $0+$1.count }),8*1024*1024)
+        XCTAssertLessThan(archive.pages.values.map(\.count).max()!,NativePackage.maxPage)
+        XCTAssertNotNil(archive.binding)
+        let note = Notebook(title:"Large",sourceHash:nil,pages:pages)
+        let decoded = try await store.decodeClock(archive.binding,note:note)
+        XCTAssertEqual(decoded.count,200)
+        XCTAssertEqual(decoded.values.reduce(0,{ $0+$1.count }),200_000)
+
+        let folder = root.appendingPathComponent("Large.notegoose")
+        let snapshot = DocumentSnapshot(document:note,revision:0,
+                                        pages:pages.map { CommittedPage(page:$0,strokes:[]) })
+        _ = try NotebookFilePackage.write(snapshot,at:folder,replacing:nil,writer:UUID(),position:nil,
+                                          pdf:{ _ in URL(fileURLWithPath:"/nonexistent") },
+                                          image:{ _ in URL(fileURLWithPath:"/nonexistent") },
+                                          audio:{ _ in URL(fileURLWithPath:"/nonexistent") },
+                                          pageInkClocks:archive.pages)
+        let state = try NotebookFilePackage.read(folder)
+        XCTAssertEqual(state.manifest.version,14)
+        XCTAssertNil(state.manifest.inkClock)
+        XCTAssertEqual(state.manifest.pageInkClocks?.count,200)
+        let clocks = try NotebookFilePackage.readClocks(state.manifest,in:folder)
+        XCTAssertEqual(clocks?.count,200)
+    }
+
+    func testLegacySingleBlobClockStillDecodes() async throws {
+        let page = NotePage(mapping:try PageMapping(crop:PageBox(x:0,y:0,width:600,height:800)),sourceIndex:nil)
+        let note = Notebook(title:"Legacy",sourceHash:nil,pages:[page])
+        let stamp = InkStamp(position:0,generation:0,hash:Data(repeating:7,count:32),parent:nil)
+        let stroke = UUID()
+        let legacy = try PropertyListEncoder().encode([page.id:[stroke:stamp]])
+        let store = try NotebookStore(root:try NativePackage.directory())
+        let decoded = try await store.decodeClock(legacy,note:note)
+        XCTAssertEqual(decoded[page.id]?[stroke],stamp)
+    }
+}

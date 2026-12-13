@@ -2,7 +2,7 @@
 
 **Your notes should outlive the app.** You can read, edit and rebuild an individual notebook independently. You can also extract the original PDFs, stored images and audio, page order, text, stroke samples and vector outlines separately. A compatible implementation can do all of this without launching NoteGoose, contacting a server or obtaining a decryption key.
 
-This specification covers files written by NoteGoose 0.2 (build 3). The container signature uses version 1. Notebook manifests support versions 1 through 13. In the sample library backup, the SQLite schema versions are 32 for notebook content and 3 for reading state. These versions are independent. Readers and writers should first verify the file signature, manifest version and resource digests. Start with a copy of your document.
+This specification covers files written by NoteGoose 0.3 (build 4). The container signature uses version 1. Notebook manifests support versions 1 through 14. In the sample library backup, the SQLite schema versions are 32 for notebook content and 3 for reading state. These versions are independent. Readers and writers should first verify the file signature, manifest version and resource digests. Start with a copy of your document.
 
 [Ink, coordinates and SVG](docs/format/INK.md) · [Library backups, databases and queries](docs/format/BACKUP.md) · [Two hand-written JSON files](Examples/Hello/)
 
@@ -40,7 +40,7 @@ python3 -B Tools/notegoose_extract.py Examples/Sample.ngbackup Library
 **Choose the input for editing.** Edit the JSON in a working copy of `Book` and run `python3 -B Tools/notegoose_pack.py --from-json Book Changed.ngexport`. This mode ignores the old plist files, re-encodes every page, recomputes page sizes and digests, and uses the `revision` you supplied. If you change notebook content, increment `revision` accordingly and test the result in a separate library. Importing a notebook may reassign duplicate identifiers. A higher `revision` never grants permission to overwrite a document on another device.
 
 - `--from-json` accepts UTF-8 JSON with no duplicate keys, nulls or nonfinite numbers. The current notebook model uses only dictionaries, arrays, strings, booleans, integers and real numbers. Avoid JSON editors that round large integers. If the notebook uses no media, you can omit `entries` and the tool will construct it in page order. If you supply it, page entries must follow the same order as their descriptors. Media references, byte counts and digests must remain valid. Page filenames use at least six decimal digits for the page number. A new source directory needs only the referenced files.
-- The default mode preserves bytes. For an ordinary `.ngexport` written by the app, the packer can reassemble unedited plists and original resources into a byte-for-byte copy. When converting a working package to an exchange file, it removes the package-only fields `fileWriter`, `readingPosition` and `inkClock` and re-encodes the manifest. It leaves existing working packages, backing databases and backups untouched.
+- The default mode preserves bytes. For an ordinary `.ngexport` written by the app, the packer can reassemble unedited plists and original resources into a byte-for-byte copy. When converting a working package to an exchange file, it removes the package-only fields `fileWriter`, `readingPosition`, `inkClock` and `pageInkClocks` and re-encodes the manifest. It leaves existing working packages, backing databases and backups untouched.
 - The tools check the container structure, digests, ordering and selected object relationships. They never follow web links, execute SQL or decode media. They do not automatically reflow text, update brush geometry or recalculate scaling. When editing text, adjust style runs and frame height together. In the synthetic sample, you can replace the single line `NoteGoose sample` with `Open format test` and keep the original frame height.
 - Original PDFs may contain unselected pages, annotations, forms or signatures. Partial erasure, masking and cropping cannot guarantee removal of the original data from every copy. Treat recovery and external sharing as separate tasks. Consider the privacy of deleted content and earlier revisions when keeping working packages and backups.
 
@@ -94,7 +94,7 @@ The signature consists of the 16 ASCII bytes of `NOTEGOOSELIBRARY` followed by a
 
 | Key | Type and rules |
 | --- | --- |
-| `version` | Integer feature version from 1 through 13. Choose it using the table below. |
+| `version` | Integer feature version from 1 through 14. Choose it using the table below. |
 | `revision` | Current revision, an integer from 0 through 2⁶³−2. Never use this value to count strokes or decide whether another writer’s changes conflict. |
 | `document` | A `Notebook` dictionary, described in the next section |
 | `entries` | An array of `Entry` records whose order determines the payload order |
@@ -102,7 +102,8 @@ The signature consists of the 16 ASCII bytes of `NOTEGOOSELIBRARY` followed by a
 | `audio?`, `cues?` | Arrays of audio clips and time cues, described in section 5. Omitted arrays default to empty. |
 | `fileWriter?` | UUID of the writer that published the working package. It identifies local writebacks. A new writer must never assume an existing writer’s identity. |
 | `readingPosition?` | Current reading anchor in a working package, `{pageID,point,alignment,zoom}`. The point uses current page coordinates, alignment gives the relative position in the viewport and zoom must be positive. Page bookmarks and the full reading database state are separate. |
-| `inkClock?` | Optional working-package merge history stored as binary plist data. See [ink synchronization](#ink-synchronization). Readers can render or export the current snapshot without it. |
+| `inkClock?` | Legacy working-package merge history stored as one binary plist. Read for compatibility with v0.2 files; new writers use `pageInkClocks`. See [ink synchronization](#ink-synchronization). |
+| `pageInkClocks?` | Optional dictionary from page UUID to `{sha256, size}`. The object holds that page's binary-plist merge register. Version 14 is required when this field is present. Readers can render or export without these objects. |
 
 Each `Entry` is a dictionary `{kind,key,sha256,size}`. The size is a positive integer giving the payload length in bytes. The cumulative length must fit in UInt64. Each `(kind,key)` pair must be unique. Objects with identical payload hashes can have distinct identities.
 
@@ -117,7 +118,7 @@ When writing a complete notebook, the app emits all pages first, followed by thr
 
 ### Choosing the manifest version
 
-Use the highest version required by any feature present. The current decoder supports versions 1 through 13. Track the manifest version independently of the brush version, text layout version, SQLite schema version and final byte of the container signature.
+Use the highest version required by any feature present. The current decoder supports versions 1 through 14. Track the manifest version independently of the brush version, text layout version, SQLite schema version and final byte of the container signature.
 
 | Minimum version | Feature or condition |
 | ---: | --- |
@@ -134,8 +135,9 @@ Use the highest version required by any feature present. The current decoder sup
 | 11 | A text box has styleRuns |
 | 12 | A text box has layoutVersion 4 |
 | 13 | A stroke, shape or text box uses a custom `#RRGGBB` value for InkColor |
+| 14 | The working manifest carries `pageInkClocks` instead of the legacy `inkClock` |
 
-When `--from-json` encounters a custom color, it automatically raises a supported earlier manifest version to v13. With preset colors alone, it preserves the input version. When reading a binary notebook, the tools reject custom colors in v1 through v12 and stop. Readers that support only v12 or earlier cannot open notebooks with custom colors.
+When `--from-json` encounters a custom color, it automatically raises a supported earlier manifest version to v13. A working package with per-page clock objects uses v14. With preset colors alone, it preserves the input version. When reading a binary notebook, the tools reject custom colors in v1 through v12 and stop. Readers that support only v12 or earlier cannot open notebooks with custom colors.
 
 Document new features, read and write constraints and compatibility limits for future extensions. Add standalone samples and regression tests. Skipping a record can lose its meaning. Preserve the original file before handling a future version.
 
@@ -214,9 +216,9 @@ The Python source code in `Tools/` is licensed under the [Mozilla Public License
 
 ## Ink synchronization
 
-The optional `inkClock` field belongs to a working package. The page objects contain the complete visible ink. The extra field describes how to reconcile concurrent versions. It can be decoded with `plistlib.loads(manifest["inkClock"])`. The extractor preserves the original bytes in `manifest.plist` and omits this field from editable JSON. Exchange files omit it.
+The optional merge metadata belongs to a working package. The page objects contain the complete visible ink. The metadata describes how to reconcile concurrent versions. A v0.2 file stores one binary plist in `inkClock`. A v0.3 file stores one immutable object per page and lists `{sha256, size}` under `pageInkClocks`; manifest version 14 marks this layout, so a v0.2 app rejects the file instead of ignoring the clock. New writers do not emit `inkClock`. The extractor preserves the original manifest in `manifest.plist`, omits both clock fields from editable JSON, and ignores the clock objects because they are not in the entry list. Exchange files omit them.
 
-The outer plist array alternates page UUIDs and their registers. Each register array alternates an original stroke UUID and a dictionary. Group partial-erase fragments under their original `fragmentOf` UUID. Each dictionary holds the following fields.
+For `inkClock`, the outer plist array alternates page UUIDs and their registers. For `pageInkClocks`, each object is one page register. Each register array alternates an original stroke UUID and a dictionary. Group partial-erase fragments under their original `fragmentOf` UUID. Each dictionary holds the following fields.
 
 | Field | Meaning |
 |---|---|

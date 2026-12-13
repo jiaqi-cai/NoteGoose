@@ -16,6 +16,17 @@ package enum NativePackage {
             self.size = size
         }
     }
+    /// A per-page merge clock stored beside the page objects. It is not a page
+    /// or media entry, so readers that only need the visible document ignore it.
+    package struct ClockEntry: Codable, Equatable {
+        package let sha256: String
+        package let size: Int
+
+        package init(sha256: String, size: Int) {
+            self.sha256 = sha256
+            self.size = size
+        }
+    }
     package struct Manifest: Codable {
         package var version: Int
         package let document: Notebook
@@ -26,7 +37,9 @@ package enum NativePackage {
         package var cues: [AudioCue]? = nil
         package var fileWriter: UUID? = nil
         package var readingPosition: ReadingPosition? = nil
-        // Only working packages carry the optional per-stroke merge clocks.
+        // Only working packages carry optional merge clocks. `pageInkClocks`
+        // points at immutable objects; `inkClock` is the v0.2 single-blob form.
+        package var pageInkClocks: [String: ClockEntry]? = nil
         package var inkClock: Data? = nil
 
         package func supportsColors(of page:CommittedPage) -> Bool {
@@ -50,6 +63,7 @@ package enum NativePackage {
     package static let maxManifest = 16*1024*1024
     package static let maxPage = 128*1024*1024
     package static let customColorVersion = 13
+    package static let pageClockVersion = 14
 
     // Per-run text RGBA predates custom object colors and has its own version gate.
     package static func hasCustomColors(_ page:CommittedPage) -> Bool {
@@ -69,7 +83,7 @@ package enum NativePackage {
     }
 
     package static func validateManifest(_ manifest:Manifest) throws -> UInt64 {
-        guard (1...13).contains(manifest.version) else { throw NoteError.invalid("不支持此原生笔记包版本") }
+        guard (1...14).contains(manifest.version) else { throw NoteError.invalid("不支持此原生笔记包版本") }
         guard manifest.revision >= 0, manifest.revision < Int.max, !manifest.document.pages.isEmpty else { throw invalid }
         var bytes:UInt64 = 0
         var keys = Set<String>()
@@ -81,6 +95,15 @@ package enum NativePackage {
             case .pdf, .image, .audio: guard entry.key == entry.sha256 else { throw invalid }
             }
             bytes += UInt64(entry.size)
+        }
+        if let clocks = manifest.pageInkClocks {
+            let pages = Set(manifest.document.pages.map { $0.id.uuidString })
+            guard manifest.inkClock == nil, clocks.count <= pages.count else { throw invalid }
+            var hashes = Set<String>()
+            for (page, clock) in clocks {
+                guard pages.contains(page), validHash(clock.sha256), clock.size > 0,
+                      clock.size <= maxPage, hashes.insert(clock.sha256).inserted else { throw invalid }
+            }
         }
         return bytes
     }

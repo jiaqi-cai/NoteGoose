@@ -582,6 +582,16 @@ private struct LibraryDataView: View {
                 Text("备份包含当前资料库中打开过的笔记，包括外部笔记在本机保存的版本。恢复时会创建独立资料库。")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            if let status = library.folderBackup {
+                Section("自动备份") {
+                    Text(status.folder)
+                    if let last = status.lastFile {
+                        Text("最近备份：\(last)")
+                    }
+                    Text("成功备份后只保留最近 7 份，旧备份会自动删除。手动放入备份文件夹的其他文件不受影响。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             if !library.restoredLibraries.isEmpty {
                 Section("恢复库") {
                     Button("原资料库") { switchTo(nil) }

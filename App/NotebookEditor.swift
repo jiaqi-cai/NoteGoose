@@ -2390,7 +2390,9 @@ private struct ReaderSceneCallbacks: ViewModifier {
             .onReceive(NotificationCenter.default.publisher(for:UIScene.didEnterBackgroundNotification)) { notification in
                 guard let scene = notification.object as? UIWindowScene, scene === viewport.view?.viewIfLoaded?.window?.windowScene else { return }
                 viewport.view?.background()
-                library.audioCapture.finish()
+                // A lecture recording is allowed to continue when this window
+                // leaves the foreground. Closing the notebook still calls
+                // AudioCapture.finish() through finishCurrentInput().
                 library.audioPlayback.pause()
                 library.saveOnBackground()
             }
