@@ -12,32 +12,6 @@ import SearchEngine
 import InkEngine
 import EditorKit
 
-/// A .notegoose document is a file package. File coordination also delivers
-/// changes to its contents (including a replaced manifest) to this presenter.
-/// Never read or save synchronously while the provider is coordinating a write.
-private final class ExternalInkPresenter: NSObject, NSFilePresenter {
-    let presentedItemURL: URL?
-    let presentedItemOperationQueue = OperationQueue()
-    private let notify: @MainActor @Sendable (Bool) -> Void
-
-    init(url:URL, notify:@escaping @MainActor @Sendable (Bool) -> Void) {
-        presentedItemURL = url
-        self.notify = notify
-        super.init()
-        presentedItemOperationQueue.maxConcurrentOperationCount = 1
-    }
-    func presentedItemDidChange() {
-        Task { @MainActor [notify] in notify(false) }
-    }
-    func presentedItemDidGain(_ version:NSFileVersion) { presentedItemDidChange() }
-    func presentedSubitemDidChange(at url:URL) { presentedItemDidChange() }
-    func presentedSubitemDidAppear(at url:URL) { presentedItemDidChange() }
-    func presentedItemDidMove(to newURL:URL) {
-        // Resolve the saved bookmark again instead of trusting an arbitrary URL.
-        Task { @MainActor [notify] in notify(true) }
-    }
-}
-
 /// Shared by the SwiftUI reader and the browser's separate hosting controller.
 /// Writing preferences are global. Each window owns its reading preferences.
 @MainActor
@@ -80,11 +54,7 @@ final class LibraryModel: ObservableObject {
     private var peerEvents = [WindowEdit]()
     private var peerRefresh: Task<Void,Never>?
     private var peerSubscription: AnyCancellable?
-    private var externalObservation: AnyCancellable?
-    private var externalSetup: Task<Void,Never>?
-    private var externalDelay: Task<Void,Never>?
-    private var externalToken = UUID()
-    private var externalReadPending = false
+    private var inkMonitor: InkFileMonitor?
     let dragWindow = UUID()
     private static let dragWindows = NSMapTable<NSUUID,LibraryModel>.strongToWeakObjects()
 
@@ -202,6 +172,7 @@ final class LibraryModel: ObservableObject {
     private var waitingPositions = [UUID: ReadingPosition]()
     private var positionDelay: Task<Void, Never>?
     private var positionWrite: Task<Bool, Never>?
+    private var metadataRetry: Task<Void, Never>?
     @Published var message: String?
     private var refreshAfterClose = false
     @Published var working = false {
@@ -273,7 +244,7 @@ final class LibraryModel: ObservableObject {
                 readerViewport?.finishInput()
                 readerViewport?.checkpoint()
                 await flush()
-                guard queue.isEmpty, await savePositions() else { return }
+                guard unsaved == 0, await savePositions() else { return }
             }
             var failures = [String]()
             for file in files {
@@ -298,21 +269,23 @@ final class LibraryModel: ObservableObject {
     private var importProgressToken = UUID()
     private var autoImportPausedUntil:Date?
     @Published var unsaved = 0
-    @Published private(set) var inkSaveFailed = false
-    @Published private(set) var pendingFiles = Set<UUID>()
-    @Published private(set) var syncBlocked = Set<UUID>()
+    @Published var inkStorageFull = false
+    var inkSession: LibraryInkSession?
+    var inkSubscriptions = Set<AnyCancellable>()
+    @Published var pendingFiles = Set<UUID>()
+    @Published var syncBlocked = Set<UUID>()
     @Published var share: ShareItem?
     private(set) var passageReader: SourceTextReader?
     private(set) var store: NotebookStore? {
         didSet {
             // Both library switching and backup restoration replace the store.
             // A canceled import can still return a partially committed report.
-            guard let oldValue, oldValue !== store else { return }
+            guard oldValue !== store else { return }
+            attachInkSession(store)
+            guard oldValue != nil else { return }
+            metadataRetry?.cancel()
+            metadataRetry = nil
             stopObservingInk()
-            publishRetry?.cancel()
-            publishRetry = nil
-            pendingFiles.removeAll()
-            syncBlocked.removeAll()
             resetPasswordSession()
             inboxImportTask?.cancel()
             inboxImportTask = nil
@@ -324,8 +297,6 @@ final class LibraryModel: ObservableObject {
     }
     let audioCapture = AudioCapture()
     let audioPlayback = AudioPlayback()
-    private var queue = [(page:NotePage, stroke:Stroke, document:UUID, stamp:AudioStamp?)]()
-    private var writeTask: Task<Void, Never>?
     struct ShareItem: Identifiable {
         let id = UUID()
         let url: URL
@@ -418,6 +389,9 @@ final class LibraryModel: ObservableObject {
             throw NoteError.invalid(String(localized: "找不到所选资料库"))
         }
         let next = try await Task.detached { try NotebookStore(root:root) }.value
+        // Replay before the file catalog can reconcile older provider snapshots.
+        store = next
+        await inkSession?.queue.replay()
         let files = LocalDocuments.home(for:root)
         let preparation = Self.preparingFiles[root] ?? Task { try await next.prepareFileLibrary(in:files) }
         Self.preparingFiles[root] = preparation
@@ -427,7 +401,6 @@ final class LibraryModel: ObservableObject {
             // The native browser already owns the scene. Publish its working
             // folder without presenting an editor before a document is ready.
             filesDirectory = files
-            store = next
             selectedLibraryID = id
             catalog = LibraryCatalog()
             tabs = WorkspaceTabs()
@@ -444,7 +417,6 @@ final class LibraryModel: ObservableObject {
         catch { message = String(localized: "阅读状态加载失败。\n")+error.localizedDescription }
         workspace.reconcile(with:Set(contents.entries.filter { !$0.trashed }.map(\.id)))
         incomingVersions = []
-        store = next
         Task.detached(priority:.utility) { next.purgeImportedOriginals() }
         passageReader = SourceTextReader(asset:{ next.asset($0) })
         catalog = contents; tabs = workspace; recentIDs = visits
@@ -458,7 +430,7 @@ final class LibraryModel: ObservableObject {
     }
 
     func switchLibrary(_ id:UUID?) async {
-        guard selectedLibraryID != id, active == nil, !working, queue.isEmpty else { return }
+        guard selectedLibraryID != id, active == nil, !working, unsaved == 0 else { return }
         working = true
         defer { working = false }
         guard await savePositions() else { return }
@@ -498,7 +470,10 @@ final class LibraryModel: ObservableObject {
         working = true; defer { working = false }
         do {
             let next = try await scanHome(filesDirectory,store:store)
-            if next.folders != catalog.folders || next.entries != catalog.entries { catalog = next }
+            if next.folders != catalog.folders || next.entries != catalog.entries {
+                catalog = next
+                await inkSession?.queue.replay()
+            }
             var reconciled = tabs
             reconciled.reconcile(with:Set(next.entries.map(\.id)))
             if reconciled != tabs { tabs = reconciled }
@@ -513,7 +488,7 @@ final class LibraryModel: ObservableObject {
     /// file. Only loose files are candidates, including PDFs, images and
     /// ZIP archives.
     func watchDocumentInbox() async {
-        if active != nil, externalObservation == nil { observeExternalInk() }
+        if active != nil, inkMonitor == nil { observeExternalInk() }
         while !Task.isCancelled {
             await importFromDocumentInbox()
             do { try await Task.sleep(for:.seconds(3)) } catch { return }
@@ -702,7 +677,7 @@ final class LibraryModel: ObservableObject {
         guard let store, !working, active == nil else { return nil }
         working = true
         defer { working = false }
-        guard queue.isEmpty, await savePositions() else { return nil }
+        guard unsaved == 0, await savePositions() else { return nil }
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         do {
             try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:false)
@@ -810,7 +785,7 @@ final class LibraryModel: ObservableObject {
 
     private func handleSelection(_ url:URL?,into folder:UUID?,intent:FileIntent,requestedDestination:URL? = nil,openAfter:Bool) async throws {
         if let url, NotebookFileKind.resolve(url.pathExtension) == .backup {
-            guard let restoredDirectory, queue.isEmpty, await savePositions() else {
+            guard let restoredDirectory, unsaved == 0, await savePositions() else {
                 throw NoteError.invalid(String(localized: "请返回资料库后恢复备份"))
             }
             let id = UUID()
@@ -851,7 +826,7 @@ final class LibraryModel: ObservableObject {
                 let (mapping, strokes) = try await Task.detached { try HandwritingFile.load(url) }.value
                 let doc = try await store.importRecording(title: url.deletingPathExtension().lastPathComponent,
                                                           pageMapping: mapping, strokes: strokes, folder: folder)
-                _ = try await store.createWorkingFile(doc.id,in:destination,external:external)
+                _ = try await store.createWorkingFileInBackground(doc.id,in:destination,external:external)
                 catalog = try await store.fileCatalog(in:filesDirectory,includingExternal:true)
                 if openAfter { await open(doc) }
                 return
@@ -891,7 +866,7 @@ final class LibraryModel: ObservableObject {
             return
         }
         let doc = try await store.createBlank(title: String(localized: "笔记 \(catalog.entries.count + 1)"), folder: folder, paper:ReaderPreferences.defaultPaper)
-        _ = try await store.createWorkingFile(doc.id,in:filesDirectory)
+        _ = try await store.createWorkingFileInBackground(doc.id,in:filesDirectory)
         catalog = try await store.fileCatalog(in:filesDirectory,includingExternal:true)
         if openAfter { await open(doc) }
     }
@@ -976,7 +951,7 @@ final class LibraryModel: ObservableObject {
         defer { working = false }
         readerViewport?.finishInput()
         await flush()
-        guard queue.isEmpty else { return false }
+        guard unsaved == 0 else { return false }
         do {
             var sources:[Notebook] = []
             for id in request.sources {
@@ -987,7 +962,7 @@ final class LibraryModel: ObservableObject {
             }
             let results = try await store.compose(request,expected:sources,folder:folder)
             if let filesDirectory {
-                for note in results { _ = try await store.createWorkingFile(note.id,in:filesDirectory) }
+                for note in results { _ = try await store.createWorkingFileInBackground(note.id,in:filesDirectory) }
             }
             catalog = try await store.fileCatalog(in:filesDirectory,includingExternal:true)
             if let first = results.first { await open(first) }
@@ -1009,7 +984,7 @@ final class LibraryModel: ObservableObject {
             let unpublished = try await store.hasUnpublishedEdits(doc.id)
             let blocked = try await store.syncBlockedReason(for:doc.id)
             guard self.store === store else { return }
-            updateSyncStatus(doc.id,blocked:blocked,unpublished:unpublished,onOpen:true)
+            updateSyncStatus(doc.id,blocked:blocked,unpublished:unpublished)
             permissions = rights
         } catch is CancellationError { return } catch { message = error.localizedDescription; return }
         unavailablePosition = nil
@@ -1066,7 +1041,7 @@ final class LibraryModel: ObservableObject {
             defer { working = false }
             readerViewport?.finishInput()
             await flush()
-            guard queue.isEmpty,await savePositions(),active?.id == destination.id,
+            guard unsaved == 0,await savePositions(),active?.id == destination.id,
                   source.active?.id == drag.document else {
                 message = String(localized: "笔记当前无法移动页面，请在保存完成后重试。")
                 return
@@ -1086,83 +1061,23 @@ final class LibraryModel: ObservableObject {
         Self.windowEdits.send(WindowEdit(source:ObjectIdentifier(self),library:store.root,document:document,page:page,geometry:geometry))
     }
 
-    private func notifyIncomingInk(_ pages:Set<UUID>,document:UUID,in store:NotebookStore) {
-        for page in pages {
-            let event = WindowEdit(source:ObjectIdentifier(self),library:store.root,document:document,page:page,geometry:false)
-            // Our own window filters out events it sent. Use the same idle
-            // refresh path here so a Pencil gesture is never interrupted.
-            if self.store === store, active?.id == document { enqueueRefresh(event) }
-            Self.windowEdits.send(event)
-        }
-    }
-
-    private func notifyIncomingStructure(document:UUID,in store:NotebookStore) {
-        let event = WindowEdit(source:ObjectIdentifier(self),library:store.root,document:document,page:nil,geometry:true)
-        if self.store === store, active?.id == document { enqueueRefresh(event) }
-        Self.windowEdits.send(event)
-    }
-
-    private var cloudPoll:Task<Void,Never>?
-
     private func stopObservingInk() {
-        externalToken = UUID()
-        cloudPoll?.cancel(); cloudPoll = nil
-        externalSetup?.cancel(); externalSetup = nil
-        externalDelay?.cancel(); externalDelay = nil
-        externalReadPending = false
-        externalObservation = nil
+        inkMonitor?.stop()
+        inkMonitor = nil
     }
 
-    private func observeExternalInk() {
+    func observeExternalInk() {
         stopObservingInk()
         guard let id = active?.id, let store, presentingScene?.activationState == .foregroundActive else { return }
-        let token = externalToken
-        externalSetup = Task { [weak self] in
-            guard let url = try? await store.externalWorkingFile(for:id),
-                  let self, self.externalToken == token, self.store === store, self.active?.id == id,
-                  self.presentingScene?.activationState == .foregroundActive else { return }
-            let selection = FileSelection(url)
-            let presenter = ExternalInkPresenter(url:url) { [weak self] moved in
-                guard let self, self.externalToken == token else { return }
-                if moved { self.observeExternalInk() }
-                else { self.requestExternalInk() }
-            }
-            NSFileCoordinator.addFilePresenter(presenter)
-            self.externalObservation = AnyCancellable {
-                NSFileCoordinator.removeFilePresenter(presenter)
-                withExtendedLifetime(selection) {}
-            }
-            // Cover the interval between the initial read and registration.
-            self.requestExternalInk()
-            if url.pathComponents.contains("com~apple~CloudDocs") {
-                // The initial notification may precede the referenced objects.
-                // Check again even if the provider does not send a second event.
-                self.cloudPoll = Task { [weak self] in
-                    while !Task.isCancelled {
-                        do { try await Task.sleep(for:.seconds(3)) } catch { return }
-                        guard let self,self.externalToken == token else { return }
-                        // A provider event or an explicit retry can still resolve a blocked file.
-                        if self.syncBlocked.contains(id) { continue }
-                        self.requestExternalInk()
-                    }
-                }
-            }
-        }
-    }
-
-    private func requestExternalInk() {
-        guard externalDelay == nil, !externalReadPending else { return }
-        externalDelay = Task { [weak self] in
-            do { try await Task.sleep(for:.milliseconds(180)) } catch { return }
-            guard let self, !Task.isCancelled else { return }
-            self.externalDelay = nil
-            guard self.presentingScene?.activationState == .foregroundActive else { return }
-            self.externalReadPending = true
-            self.schedulePeerRefresh()
-        }
+        inkMonitor = InkFileMonitor(library: self, store: store, document: id)
+        inkMonitor?.start()
     }
 
     func reconcileForeground() {
+        if let queue = inkSession?.queue {
+            Task { await queue.replay() }
+            for id in pendingFiles { queue.files.request(id, immediately: true) }
+        }
         guard let store,let note = active else { return }
         observeExternalInk()
         enqueueRefresh(WindowEdit(source:ObjectIdentifier(self),library:store.root,document:note.id,page:nil,geometry:true))
@@ -1181,51 +1096,24 @@ final class LibraryModel: ObservableObject {
         schedulePeerRefresh()
     }
 
-    private func schedulePeerRefresh() {
-        guard peerRefresh == nil, externalReadPending || !peerEvents.isEmpty else { return }
+    func schedulePeerRefresh() {
+        guard peerRefresh == nil, !peerEvents.isEmpty else { return }
         peerRefresh = Task { await refreshPeerEdits() }
     }
 
-    private var canRefreshPeer: Bool {
-        !working && queue.isEmpty && readerViewport?.hasActivePageInteraction != true
+    var canRefreshPeer: Bool {
+        !working && unsaved == 0 && readerViewport?.hasActivePageInteraction != true
     }
 
     private func refreshPeerEdits() async {
         defer { peerRefresh = nil }
-        while externalReadPending || !peerEvents.isEmpty {
+        while !peerEvents.isEmpty {
             guard let store,let before = active else { peerEvents.removeAll(); return }
             peerEvents.removeAll { $0.library != store.root || $0.document != before.id }
-            guard externalReadPending || !peerEvents.isEmpty else { return }
+            guard !peerEvents.isEmpty else { return }
             guard canRefreshPeer else {
-                if inkSaveFailed { return }
+                if unsaved > 0 { return }
                 try? await Task.sleep(for:.milliseconds(100))
-                continue
-            }
-            if externalReadPending {
-                externalReadPending = false
-                // A provider can temporarily expose an incomplete package.
-                // Only an explicit save can acknowledge pending local edits.
-                guard presentingScene?.activationState == .foregroundActive else { continue }
-                do {
-                    let changed = try await store.refreshExternalInk(before.id)
-                    guard self.store === store else { continue }
-                    notifyIncomingInk(changed,document:before.id,in:store)
-                    if let updated = try? await store.notebook(before.id), self.store === store, updated.pages != before.pages {
-                        notifyIncomingStructure(document:before.id,in:store)
-                    }
-                    // An empty refresh can mean there are unpublished local edits.
-                    // Only a cleared FileLink reason confirms that the block ended.
-                    if syncBlocked.contains(before.id) {
-                        let unpublished = try await store.hasUnpublishedEdits(before.id)
-                        let blocked = try await store.syncBlockedReason(for:before.id)
-                        guard self.store === store,active?.id == before.id else { continue }
-                        updateSyncStatus(before.id,blocked:blocked,unpublished:unpublished)
-                    }
-                } catch let blocked as SyncBlockedError {
-                    await recordSyncBlock(blocked,for:before.id,in:store)
-                } catch {
-                    // An incomplete transfer can be retried by the next provider event or poll.
-                }
                 continue
             }
             let events = peerEvents
@@ -1271,10 +1159,12 @@ final class LibraryModel: ObservableObject {
                 verifiedContent = version
             } catch {
                 guard self.store === store, active?.id == before.id else { continue }
-                message = String(localized: "读取另一窗口的编辑失败。")+error.localizedDescription
-                if events.contains(where:{ $0.geometry }) {
-                    await leaveWorkspace()
-                }
+                // A transient read failure must not dismiss a writing session.
+                // Coalesce the missed invalidations into one subsequent refresh.
+                peerEvents.append(WindowEdit(source: ObjectIdentifier(self), library: store.root,
+                                             document: before.id, page: nil, geometry: true))
+                verifiedContent = nil
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
             }
         }
     }
@@ -1311,7 +1201,10 @@ final class LibraryModel: ObservableObject {
                     if waitingPositions[id] == anchor { waitingPositions.removeValue(forKey: id) }
                 }
                 return true
-            } catch { message = String(localized: "阅读位置保存失败：\(error.localizedDescription)"); return false }
+            } catch {
+                scheduleMetadataRetry()
+                return false
+            }
         }
         positionWrite = work
         return await work.value
@@ -1326,9 +1219,9 @@ final class LibraryModel: ObservableObject {
         readerViewport?.finishInput()
         readerViewport?.checkpoint()
         await flush()
-        guard queue.isEmpty,await savePositions() else { return false }
+        guard unsaved == 0,await savePositions() else { return false }
         if let id = active?.id, let store {
-            await publishFile(id,in:store)
+            publishFile(id,in:store)
         }
         audioCapture.finish()
         audioPlayback.stop()
@@ -1371,7 +1264,18 @@ final class LibraryModel: ObservableObject {
                 preferences.set(physicalSession,forKey:"workspace.lastPrimary")
             }
         }
-        catch { message = String(localized: "无法保存窗口标签。\n")+error.localizedDescription }
+        catch { scheduleMetadataRetry() }
+    }
+
+    private func scheduleMetadataRetry() {
+        guard metadataRetry == nil else { return }
+        metadataRetry = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.metadataRetry = nil
+            _ = await self.savePositions()
+            await self.persistTabs(ifChanged: true)
+        }
     }
 
     func closeTab(_ id: UUID) async {
@@ -1392,17 +1296,9 @@ final class LibraryModel: ObservableObject {
         } else { tabs = next }
         await persistTabs()
     }
-    func queuedInk(on page: UUID) -> [Stroke] { queue.compactMap { $0.page.id == page ? $0.stroke : nil } }
-    func addStroke(_ page: NotePage, _ stroke: Stroke, in document: UUID) {
-        guard permissions.editable else { message = String(localized: "原件权限限制此笔记本为只读"); return }
-        queue.append((page,stroke,document,audioCapture.stamp ?? audioPlayback.stamp))
-        readerViewport?.presentPending(stroke,on:page.id)
-        unsaved = queue.count
-        Task { await flush() }
-    }
     func saveOnBackground() {
         stopObservingInk()
-        guard let store, active != nil || !pendingFiles.isEmpty || !queue.isEmpty || !waitingPositions.isEmpty || positionWrite != nil else { return }
+        guard let store, active != nil || !pendingFiles.isEmpty || unsaved > 0 || !waitingPositions.isEmpty || positionWrite != nil else { return }
         let current = active?.id
         var identifier = UIBackgroundTaskIdentifier.invalid
         @MainActor func finishBackgroundTask() {
@@ -1422,123 +1318,12 @@ final class LibraryModel: ObservableObject {
             if let current { retry.insert(current) }
             for id in retry {
                 guard self.store === store, identifier != .invalid else { break }
-                await publishFile(id,in:store)
+                inkSession?.queue.files.request(id, immediately: true)
             }
+            await inkSession?.queue.files.waitForCurrentAttempts()
         }
     }
 
-    func flush() async {
-        if let writeTask {
-            await writeTask.value
-            if !queue.isEmpty { await flush() }
-            return
-        }
-        guard let store, !queue.isEmpty else { return }
-        let task = Task { await drainQueue(to: store) }
-        writeTask = task
-        await task.value
-    }
-
-    private func drainQueue(to store: NotebookStore) async {
-        defer { writeTask = nil; if !inkSaveFailed { schedulePeerRefresh() } }
-        while !queue.isEmpty {
-            let batch = queue
-            do {
-                let report = try await store.append(batch.map {
-                    PendingInk(page:$0.page,stroke:$0.stroke,document:$0.document,stamp:$0.stamp)
-                })
-                if report.audioDropped {
-                    message = String(localized: "笔迹已保存。原音频或时间位置已改变，这一笔未关联音频。")
-                    audioPlayback.stop()
-                }
-                // The database now holds the whole batch. Remove the same prefix
-                // before any provider I/O so a crash cannot replay or lose it.
-                let saved = Array(batch.prefix(report.saved))
-                queue.removeFirst(report.saved)
-                unsaved = queue.count
-                var documents = [UUID:UUID]()
-                for item in saved { documents[item.page.id] = item.document }
-                if let note = active, saved.contains(where:{ item in note.pages.contains(where:{ $0.id == item.page.id }) }) {
-                    canUndoEdit = true
-                    canRedoEdit = (try? await store.canRedo(note.id)) ?? canRedoEdit
-                }
-                for page in documents.keys { readerViewport?.reloadInk(on: page) }
-                for document in Set(documents.values) { await publishFile(document,in:store) }
-                for (page,document) in documents {
-                    publishWindowEdit(document:document,page:page,geometry:false)
-                }
-                if inkSaveFailed { inkSaveFailed = false }
-            } catch {
-                inkSaveFailed = true
-                schedulePublishRetry()
-                return
-            }
-        }
-    }
-    private var publishRetry:Task<Void,Never>?
-
-    private func updateSyncStatus(_ id:UUID,blocked:String?,unpublished:Bool,onOpen:Bool = false) {
-        let wasBlocked = syncBlocked.contains(id)
-        if let blocked {
-            if !wasBlocked { syncBlocked.insert(id) }
-            if onOpen || (!wasBlocked && active?.id == id) { message = blocked }
-        } else if wasBlocked { syncBlocked.remove(id) }
-        let pending = unpublished && blocked == nil
-        if pending != pendingFiles.contains(id) {
-            if pending { pendingFiles.insert(id) } else { pendingFiles.remove(id) }
-        }
-        if pendingFiles.isEmpty { publishRetry?.cancel(); publishRetry = nil }
-    }
-
-    private func recordSyncBlock(_ error:SyncBlockedError,for id:UUID,in store:NotebookStore) async {
-        guard self.store === store else { return }
-        updateSyncStatus(id,blocked:error.reason,unpublished:true)
-        try? await store.markSyncBlocked(id,reason:error.reason)
-    }
-
-    /// The SQLite commit is the save. File publication is a background sync:
-    /// a slow or unavailable provider only keeps the document in this queue.
-    private func publishFile(_ id: UUID, in store: NotebookStore) async {
-        guard self.store === store else { return }
-        do {
-            let beforePages = (try? await store.notebook(id))?.pages
-            let changed = try await store.saveWorkingFileReceivingInk(id)
-            guard self.store === store else { return }
-            notifyIncomingInk(changed,document:id,in:store)
-            if let beforePages, let afterPages = (try? await store.notebook(id))?.pages, self.store === store, beforePages != afterPages {
-                notifyIncomingStructure(document:id,in:store)
-            }
-            guard self.store === store else { return }
-            updateSyncStatus(id,blocked:nil,unpublished:false)
-        } catch let blocked as SyncBlockedError {
-            await recordSyncBlock(blocked,for:id,in:store)
-        } catch {
-            guard self.store === store, !syncBlocked.contains(id) else { return }
-            pendingFiles.insert(id)
-            schedulePublishRetry()
-        }
-    }
-
-    private func schedulePublishRetry() {
-        guard publishRetry == nil, !pendingFiles.isEmpty else { return }
-        publishRetry = Task { [weak self] in
-            while !Task.isCancelled {
-                do { try await Task.sleep(for:.seconds(15)) } catch { return }
-                guard let self, let store = self.store else { return }
-                // An earlier attempt can suspend while another window resolves or blocks a file.
-                let retry = self.pendingFiles
-                for id in retry where self.pendingFiles.contains(id) {
-                    guard self.store === store, !Task.isCancelled else { return }
-                    await self.publishFile(id,in:store)
-                }
-                guard self.store === store, !Task.isCancelled else { return }
-                if self.pendingFiles.isEmpty { self.publishRetry = nil; return }
-            }
-        }
-    }
-    func retryWorkingFile(_ id: UUID) async {
-        if let store { await publishFile(id,in:store) }
-    }
     func legacyHighlightGlyphs(_ stroke:Stroke,on page:NotePage,in note:Notebook,text:String) async throws -> [HighlightGlyph]? {
         let boxes = ([stroke.outline] + (stroke.additionalContours ?? [])).compactMap { ring -> PageBox? in
             guard ring.count == 4 else { return nil }
@@ -1621,9 +1406,9 @@ final class LibraryModel: ObservableObject {
         defer { savingEraser = false; working = false; editingPages = false }
         let oldAnchor = readerViewport?.position
         if !savingEraser { readerViewport?.finishInput() }
-        if !queue.isEmpty { await flush() }
+        if unsaved > 0 { await flush() }
         let positioned = savingEraser ? true : await savePositions()
-        guard queue.isEmpty, positioned else { readerViewport?.view.setNeedsLayout(); return false }
+        guard unsaved == 0, positioned else { readerViewport?.view.setNeedsLayout(); return false }
         do {
             let peer = try await store.transferPartner(of:note.id,for:command)
             if let peer {
@@ -1632,8 +1417,8 @@ final class LibraryModel: ObservableObject {
             }
             let result = try await store.edit(note,command,external:external,image:image,audio:audio,time:stamp,
                 validatedPeers:peer.map { [$0] } ?? [])
-            await publishFile(note.id,in:store)
-            if let peer { await publishFile(peer.id,in:store) }
+            publishFile(note.id,in:store)
+            if let peer { publishFile(peer.id,in:store) }
             if peer != nil { catalog = try await store.fileCatalog(in:filesDirectory,includingExternal:true) }
             if let playing = audioPlayback.clip, stamp == nil,
                !(try await store.audioClips(in:note.id)).contains(where:{ $0.id == playing.id }) { audioPlayback.stop() }
@@ -1705,7 +1490,7 @@ final class LibraryModel: ObservableObject {
         if active?.id == document {
             readerViewport?.finishInput()
             await flush()
-            guard queue.isEmpty else { throw NoteError.invalid(String(localized: "当前笔迹尚未保存")) }
+            guard unsaved == 0 else { throw NoteError.invalid(String(localized: "当前笔迹尚未保存")) }
         }
         let note = try await store.notebook(document)
         guard try await sourcePermissions(note,store:store).copy else { throw NoteError.invalid(String(localized: "原件权限禁止保存独立版本")) }
@@ -1722,118 +1507,8 @@ final class LibraryModel: ObservableObject {
                 return try PDFSource.pages(file)
             }
         }
-        _ = try await store.createWorkingFile(copy.id,in:filesDirectory)
+        _ = try await store.createWorkingFileInBackground(copy.id,in:filesDirectory)
         catalog = try await store.fileCatalog(in:filesDirectory,includingExternal:true)
         return copy.id
-    }
-
-    func exportNative() async {
-        guard await readerViewport?.finishInlineText() != false else { return }
-        guard let active, let store, !working else { return }
-        working = true
-        defer { working = false }
-        readerViewport?.finishInput()
-        if !queue.isEmpty { await flush() }
-        guard queue.isEmpty else { return }
-        do {
-            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-            try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:false)
-            let url = dir.appendingPathComponent(exportTitle(active) + NotebookFileKind.exchange.suffix)
-            try await store.exportNative(active.id,to:url)
-            share = ShareItem(url:url,temporaryDirectory:dir)
-        } catch { message = error.localizedDescription }
-    }
-
-    private func exportTitle(_ note:Notebook) -> String {
-        let title = catalog.entries.first { $0.id == note.id }?.title ?? note.title
-        return NotebookBatchExport.filenameStem(title)
-    }
-
-    enum OutputFormat {
-        case ink, pdf, png
-        var filename: String {
-            switch self { case .ink: return "Handwriting.json"; case .pdf: return "Notes.pdf"; case .png: return "Page.png" }
-        }
-    }
-    func export(_ format: OutputFormat, pages: [UUID]? = nil,editableAnnotations:Bool = false) async {
-        guard await readerViewport?.finishInlineText() != false else { return }
-        guard let active, let store, !working else { return }
-        working = true; defer { working = false }
-        readerViewport?.finishInput()
-        if !queue.isEmpty { await flush() }
-        guard queue.isEmpty else { return }
-        do {
-            let selected = readerViewport?.position?.pageID ?? active.pages[index].id
-            let snapshot = try await store.snapshot(active.id,pages:format == .pdf ? pages : (format == .png ? pages ?? [selected] : [selected]))
-            if format != .ink {
-                guard try await checkOriginals(active) else { return }
-            }
-            let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let url = folder.appendingPathComponent(format == .pdf ? exportTitle(active)+".pdf" : format.filename)
-            let source = active.sourceHash.map(store.asset)
-            var handedOff = false
-            defer { if !handedOff { try? FileManager.default.removeItem(at:folder) } }
-            let files = try await Task.detached { () throws -> [URL] in
-                if format == .ink {
-                    guard let page = snapshot.pages.first(where: { $0.page.id == selected }) else {
-                        throw NoteError.invalid(String(localized: "导出选页已不存在"))
-                    }
-                    let recording = InkRecording(page: page.page, strokes: page.strokes)
-                    try JSONEncoder().encode(recording).write(to: url, options: .atomic)
-                } else {
-                    var assets = [String:URL]()
-                    for hash in Set(snapshot.document.pages.compactMap(snapshot.document.hash(for:))) {
-                        assets[hash] = store.asset(hash)
-                    }
-                    let imageURLs = store.imageURLs(snapshot.pages.flatMap(\.images))
-                    if format == .png {
-                        if pages != nil {
-                            return try PagePNG.writeSelection(snapshot,original:source,in:folder,numbering:active.pages.map(\.id),assets:assets,imageURLs:imageURLs)
-                        }
-                        try PagePNG.write(snapshot,original:source,to:url,assets:assets,imageURLs:imageURLs)
-                    } else {
-                        try VectorPDF.write(snapshot,original:source,to:url,assets:assets,imageURLs:imageURLs,editable:editableAnnotations ? .objects : .none)
-                        if let pages,try PDFSource.open(url).numberOfPages != pages.count {
-                            throw NoteError.invalid(String(localized: "生成的 PDF 页数与所选范围不符，已停止分享"))
-                        }
-                    }
-                }
-                return [url]
-            }.value
-            guard let first = files.first else { throw NoteError.invalid(String(localized: "请选择导出页面")) }
-            share = ShareItem(url:first,additionalURLs:Array(files.dropFirst()),temporaryDirectory:folder)
-            handedOff = true
-        } catch { message = error.localizedDescription }
-    }
-}
-
-extension LibraryModel {
-    func beginRecording(in document:UUID,on page:UUID) async throws {
-        guard permissions.editable, active?.id == document, let store else { throw NoteError.invalid(String(localized: "笔记本不可编辑")) }
-        guard !AudioCapture.microphoneInUse else { throw NoteError.invalid(String(localized: "已有窗口正在录音")) }
-        guard await AVAudioApplication.requestRecordPermission() else { throw NoteError.invalid(String(localized: "麦克风权限已关闭，可在系统设置中允许本应用使用麦克风")) }
-        guard active?.id == document, UIApplication.shared.applicationState == .active else { throw NoteError.invalid(String(localized: "请回到这本笔记后开始录音")) }
-        let draft = try await store.startRecordingDraft(document:document,page:page)
-        do {
-            guard active?.id == document, UIApplication.shared.applicationState == .active else { throw CancellationError() }
-            audioPlayback.stop()
-            try audioCapture.start(draft,file:store.recordingURL(draft.id))
-        } catch {
-            try await store.discardDraft(draft)
-            throw error
-        }
-    }
-
-    func saveRecording(_ draft:RecordingDraft,on page:UUID) async throws {
-        guard let store,active?.id == draft.document else { throw NoteError.invalid(String(localized: "请打开录音所在的笔记")) }
-        if audioCapture.draft?.id == draft.id { readerViewport?.finishInput(); audioCapture.finish() }
-        guard !AudioCapture.inUse(draft.id) else { throw NoteError.invalid(String(localized: "该录音正在另一个窗口采集中")) }
-        let file = store.recordingURL(draft.id)
-        let prepared = try await Task.detached { try PreparedAudio(recovering:draft,from:file) }.value
-        guard active?.id == draft.document, await editPages(.attachAudio(page:page,clip:prepared.clip),audio:prepared) else {
-            throw NoteError.invalid(message ?? String(localized: "录音仍在草稿中，可稍后保存"))
-        }
-        try await store.removeDraftFile(draft.id)
     }
 }

@@ -1,6 +1,7 @@
 import DocumentCore
 import Foundation
 import NativeDocumentIO
+import NativeDocumentReader
 import AudioEngine
 import ImageEngine
 
@@ -8,6 +9,12 @@ public struct ImportedNotebook:Sendable {
     public let notebook:Notebook
     public let originalID:UUID
     public let version:UUID?
+}
+
+private struct IncomingAsset {
+    let entry: NativePackage.Entry
+    let file, destination: URL
+    let stamp: ImportFileStamp
 }
 
 extension NotebookStore {
@@ -29,10 +36,11 @@ extension NotebookStore {
         try Task.checkCancellation()
         let task = Task.detached {
             try Task.checkCancellation()
-            let directory = try NativePackage.directory()
-            defer { try? FileManager.default.removeItem(at:directory) }
+            let workspace = try ImportWorkspace(library: self.root)
+            defer { workspace.remove() }
+            let directory = workspace.directory
             let manifest = try Self.readSelectedFile(url) { file in
-                if let delivery,try Self.hash(file) != delivery.hash { throw NoteError.invalid("分享笔记原件校验失败") }
+                if let delivery,try ImportFileStamp.digest(file) != delivery.hash { throw NoteError.invalid("分享笔记原件校验失败") }
                 return try NativePackage.unpack(file,in:directory)
             }
             let note = manifest.document
@@ -59,17 +67,29 @@ extension NotebookStore {
             var versionLabel = incomingLabel
             var sources = [String:[NotePage]](), images = [String:ImageResource]()
             var audioResources = [String:AudioResource]()
+            var assets = [IncomingAsset]()
             for (index,entry) in manifest.entries.enumerated() {
                 try Task.checkCancellation()
+                if entry.kind == .page { continue }
                 let file = directory.appendingPathComponent(String(index))
+                // unpack verified each digest. Hold the identity across the
+                // inspecting callbacks and the handoff to the database actor.
+                guard let stamp = try ImportFileStamp.read(file) else { throw NativePackage.invalid }
+                let destination: URL
                 switch entry.kind {
                 case .pdf:
+                    destination = self.asset(entry.key)
                     sources[entry.key] = try inspectPDF(file)
                     if versionLabel != nil,try allowsVersion?(file) != true { versionLabel = nil }
-                case .image: images[entry.key] = try ImageSource(file).resource
-                case .audio: audioResources[entry.key] = try AudioSource.inspect(file)
-                case .page: break
+                case .image:
+                    destination = self.imageURL(entry.key)
+                    images[entry.key] = try ImageSource(file).resource
+                case .audio:
+                    destination = self.audioURL(entry.key)
+                    audioResources[entry.key] = try AudioSource.inspect(file)
+                case .page: continue
                 }
+                assets.append(IncomingAsset(entry: entry, file: file, destination: destination, stamp: stamp))
             }
             let clips = manifest.audio ?? [], cues = manifest.cues ?? []
             guard manifest.version >= 6 || (clips.isEmpty && cues.isEmpty && audioResources.isEmpty),
@@ -95,7 +115,23 @@ extension NotebookStore {
                           source[index].mapping == page.physicalMapping else { throw NativePackage.invalid }
                 }
             }
-            return try await self.installNative(manifest,from:directory,images:images,folder:folder,copyIfPresent:copyIfPresent,copyTitle:copyTitle,incomingLabel:versionLabel,delivery:delivery,structure:structure,archiveResources:archiveResources)
+            while true {
+                try Task.checkCancellation()
+                var existing = [URL: ImportFileStamp]()
+                for asset in assets {
+                    if let stamp = try ImportFileStamp.read(asset.destination) {
+                        guard try ImportFileStamp.digest(asset.destination) == asset.entry.key else {
+                            throw NoteError.invalid("库中同名原件的哈希不符")
+                        }
+                        existing[asset.destination] = stamp
+                    }
+                }
+                if let result = try await self.installNative(manifest, from: directory, assets: assets, existing: existing,
+                    images: images, folder: folder, copyIfPresent: copyIfPresent, copyTitle: copyTitle,
+                    incomingLabel: versionLabel, delivery: delivery, structure: structure, archiveResources: archiveResources) {
+                    return result
+                }
+            }
         }
         return try await withTaskCancellationHandler {
             try await task.value
@@ -104,13 +140,22 @@ extension NotebookStore {
         }
     }
 
-    private func installNative(_ manifest: NativePackage.Manifest, from directory: URL, images: [String:ImageResource], folder: UUID?, copyIfPresent: Bool, copyTitle:String?,incomingLabel:String?,delivery:Delivery?,structure:PageStructureArchive?,archiveResources:Set<StructureResource>) throws -> ImportedNotebook {
+    private func installNative(_ manifest: NativePackage.Manifest, from directory: URL, assets: [IncomingAsset],
+        existing: [URL: ImportFileStamp], images: [String:ImageResource], folder: UUID?, copyIfPresent: Bool,
+        copyTitle: String?, incomingLabel: String?, delivery: Delivery?, structure: PageStructureArchive?,
+        archiveResources: Set<StructureResource>) throws -> ImportedNotebook? {
         try Task.checkCancellation()
         let source = manifest.document
         var createdFiles = [URL]()
         return try db.transaction {
             do {
                 if let prior = try delivered(delivery) { return ImportedNotebook(notebook:prior,originalID:source.id,version:nil) }
+                for asset in assets {
+                    guard try ImportFileStamp.read(asset.file) == asset.stamp else { throw NativePackage.invalid }
+                    // Another window can install the same asset while we are
+                    // hashing. Release the writer before checking those bytes.
+                    guard try ImportFileStamp.read(asset.destination) == existing[asset.destination] else { return nil }
+                }
                 let exists = try !db.query("SELECT 1 FROM docs WHERE id=?",[.text(source.id.uuidString)],read:{ _ in true }).isEmpty
                 guard !exists || copyIfPresent else { throw NoteError.invalid("资料库已包含同一身份的笔记本") }
                 if let copyTitle {
@@ -139,19 +184,10 @@ extension NotebookStore {
                     guard manifest.version >= 7,Set(tags.map(LibraryTag.key)).count == tags.count else { throw NativePackage.invalid }
                     for title in tags { try insertTag(title,into:note.id) }
                 }
-                for (index,entry) in manifest.entries.enumerated() where entry.kind != .page {
-                    let file = directory.appendingPathComponent(String(index))
-                    let target: URL
-                    switch entry.kind {
-                    case .pdf: target = asset(entry.key)
-                    case .image: target = imageURL(entry.key)
-                    case .audio: target = audioURL(entry.key)
-                    case .page: throw NativePackage.invalid
-                    }
-                    if FileManager.default.fileExists(atPath:target.path) {
-                        guard try Self.hash(target)==entry.key else { throw NoteError.invalid("库中同名原件的哈希不符") }
-                    } else {
-                        try FileManager.default.moveItem(at:file,to:target)
+                for asset in assets {
+                    let entry = asset.entry, target = asset.destination
+                    if existing[target] == nil {
+                        try FileManager.default.moveItem(at:asset.file,to:target)
                         createdFiles.append(target)
                     }
                     if entry.kind == .pdf {
@@ -188,7 +224,7 @@ extension NotebookStore {
                     for shape in record.shapes { try insertShape(shape,on:page.id) }
                     for box in record.textBoxes { try insertText(box,on:page.id) }
                     for image in record.images {
-                        try insertImage(image,on:page.id)
+                        try insertVerifiedImage(image,on:page.id)
                         usedImages.insert(image.resource.hash)
                     }
                     if !record.layerOrder.isEmpty { try setLayerSlots(record.layerOrder,on:page.id) }

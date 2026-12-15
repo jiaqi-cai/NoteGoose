@@ -491,8 +491,10 @@ extension NotebookStore {
             let structure = try Self.readStructure(state.manifest, in: source)
             return CloudVersion(state:state,url:source,rows:rows,clocks:clocks,structure:structure)
         }
-        guard let result = try reconcileCloud(id,at:target,binding:binding,peer:version) else { throw NativePackage.invalid }
-        return result
+        return try recordingSyncBlock(id, binding: binding) {
+            guard let result = try reconcileCloud(id,at:target,binding:binding,peer:version) else { throw NativePackage.invalid }
+            return result
+        }
     }
 
     func reconcileVersions(_ id:UUID, at url:URL) throws -> Set<UUID> {
@@ -586,16 +588,19 @@ extension NotebookStore {
                 let state = try NotebookFilePackage.read(actual)
                 guard state.digest == binding.digest, state.manifest.document.id == id else { return false }
                 if opening { try NotebookFilePackage.verifyObjects(state,in:actual) }
-                return true
-            }
-            if same {
                 if opening || binding.blocked != nil {
+                    // Rebind within the grant. A later coordinated writer can
+                    // advance FileLink as soon as the read grant is released.
+                    guard let current = try link(id), current.writer == binding.writer,
+                          current.revision == binding.revision, current.digest == binding.digest,
+                          try !hasPending(for: id) else { return false }
                     try bind(id,at:url,writer:binding.writer,digest:binding.digest,revision:binding.revision,
                              fileDocumentID:id,fileRevision:binding.fileRevision,retired:binding.retired,
                              external:true,inkClock:binding.inkClock)
                 }
-                return []
+                return true
             }
+            if same { return [] }
         }
         return try Self.coordinatedWrite(url) { actual -> Set<UUID>? in
             guard var current = try link(id),current.external == true,current.fileDocumentID == id,
@@ -630,6 +635,7 @@ extension NotebookStore {
                 baseline.revision = old.targetRevision
             }
             let initialRevision = try revision(id)
+            if receiveOnly, initialRevision != baseline.revision { return received }
             let note = try notebook(id)
             let remote = try Self.readStructure(disk.manifest, in: actual)
             // Equal visible page arrays cannot prove that a v15 fork has
@@ -652,7 +658,7 @@ extension NotebookStore {
             let result: Set<UUID>?
             if structural {
                 result = try reconcileStructureCloud(id, at: url, actual: actual, binding: baseline,
-                    disk: disk, peer: peer, old: old, remote: remote)
+                    disk: disk, peer: peer, old: old, remote: remote, localRevision: initialRevision)
             } else {
                 var merged = local
                 if let other = remote?.state { merged = merged.merged(with: other) }
@@ -672,9 +678,10 @@ extension NotebookStore {
 
     private func reconcileStructureCloud(_ id: UUID, at url: URL, actual: URL, binding: FileLink,
                                          disk: NotebookFilePackage.State, peer: CloudVersion?,
-                                         old: PendingTarget?, remote: PageStructureArchive?) throws -> Set<UUID>? {
+                                         old: PendingTarget?, remote: PageStructureArchive?,
+                                         localRevision: Int) throws -> Set<UUID>? {
         guard let plan = try prepareStructureMerge(id, at: actual, binding: binding, disk: disk,
-                                                   peer: peer, remote: remote) else { return nil }
+                                                   peer: peer, remote: remote, localRevision: localRevision) else { return nil }
         return try commitPublication(id, at: url, actual: actual, binding: binding, disk: disk,
             local: plan.localRevision, revision: plan.revision, clock: plan.archive.binding,
             changed: plan.changed, replacing: old) { folder in
@@ -947,8 +954,9 @@ extension NotebookStore {
     }
 
     private func prepareStructureMerge(_ id:UUID, at file:URL, binding:FileLink, disk:NotebookFilePackage.State,
-                                       peer:CloudVersion?, remote: PageStructureArchive?) throws -> StructureMergePlan? {
-        let manifest = disk.manifest, localRevision = try revision(id), note = try notebook(id)
+                                       peer:CloudVersion?, remote: PageStructureArchive?,
+                                       localRevision: Int) throws -> StructureMergePlan? {
+        let manifest = disk.manifest, note = try notebook(id)
         guard manifest.document.id == id, manifest.fileWriter != nil,
               try tags(for:id) == (manifest.tags ?? []),
               localRevision >= binding.revision,

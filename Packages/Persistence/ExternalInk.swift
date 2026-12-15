@@ -100,7 +100,7 @@ extension NotebookStore {
         var state = try ensureMergeState(for: id, note: note, persist: false)
         if let other = structure?.state { state = state.merged(with: other) }
         func apply() throws {
-            guard try revision(id) == local, try NotebookFilePackage.verifiedDigest(file) == remote.digest else {
+            guard try revision(id) == local, try !hasPending(for: id) else {
                 throw NoteError.invalid("文稿在打开期间改变，请重新打开")
             }
             // Incoming strokes form part of the base document, not local undo
@@ -133,6 +133,9 @@ extension NotebookStore {
             }
         }
         if mergedRevision == manifest.revision {
+            guard try NotebookFilePackage.verifiedDigest(file) == remote.digest else {
+                throw NoteError.invalid("文稿在打开期间改变，请重新打开")
+            }
             try db.transaction { try apply() }
             // Do not retire the provider's objects while accepting a download.
             let live = Set(manifest.entries.map(\.sha256))

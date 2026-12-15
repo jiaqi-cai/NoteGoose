@@ -15,6 +15,8 @@ SOURCE = Path(__file__).resolve().parents[1] / "Packages/ZipArchive"
 CANCEL = c.CFUNCTYPE(c.c_int, c.c_void_p)
 LIMIT = 128 * 1024 * 1024
 WORKERS = 8
+# ABI values published by zip_archive.h, independent of diagnostic wording.
+CANCELLED, UNSAFE_PATH, CRC, TOTAL_LIMIT = 1, 6, 21, 24
 
 
 def check_parallel(api, root):
@@ -33,7 +35,7 @@ def check_parallel(api, root):
             if rc:
                 try:
                     message = c.string_at(error).decode() if error.value else "missing error"
-                    return "CRC" if message == "ZIP 条目校验失败" else "error: " + message
+                    return "CRC" if rc == CRC else "error: " + message
                 finally:
                     libc.free(error)
             item = Path(dest) / "data.bin"
@@ -84,7 +86,7 @@ def main(root):
     args = [c.c_char_p, c.c_char_p, c.c_uint64]
     api.ng_unzip.argtypes = args + [c.c_void_p]
     check_parallel(api, root)
-    api.ng_unzip_cancellable.argtypes = args + [CANCEL, c.c_void_p, c.c_void_p]
+    api.ng_unzip_status.argtypes = args + [CANCEL, c.c_void_p]
     barrier = threading.Barrier(2, timeout=60)
 
     def run(value):
@@ -112,7 +114,7 @@ def main(root):
     if not all(a and b for a, b in results):
         raise SystemExit(1)
 
-    for failure in ("path", "capacity", "CRC"):
+    for failure, expected in (("path", UNSAFE_PATH), ("capacity", TOTAL_LIMIT), ("CRC", CRC)):
         source = root / "bad.zip"
         data = b"check-integrity"
         with zipfile.ZipFile(source, "w") as archive:
@@ -124,7 +126,7 @@ def main(root):
         with tempfile.TemporaryDirectory(dir=root) as dest:
             limit = len(data) - 1 if failure == "capacity" else LIMIT
             rc = api.ng_unzip(bytes(source), dest.encode(), limit, None)
-            if not rc or list(Path(dest).iterdir()) or (root / "escape").exists():
+            if rc != expected or list(Path(dest).iterdir()) or (root / "escape").exists():
                 raise SystemExit(f"{failure} validation failed")
     print("Rejected traversal, insufficient budget and bad CRC")
 
@@ -145,8 +147,8 @@ def main(root):
                     return 1
                 return 0
 
-            rc = api.ng_unzip_cancellable(bytes(source), dest.encode(), LIMIT, cancel, None, None)
-            if not (rc and observed and observed[0] < 4194304 and not partial.exists()
+            rc = api.ng_unzip_status(bytes(source), dest.encode(), LIMIT, cancel, None)
+            if not (rc == CANCELLED and observed and observed[0] < 4194304 and not partial.exists()
                     and sentinel.read_bytes() == b"untouched"):
                 raise SystemExit("Cancellation did not stop the active entry safely")
             print("method", method, "cancelled after", observed[0], "bytes, sibling intact")

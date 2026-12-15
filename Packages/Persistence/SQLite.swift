@@ -6,9 +6,9 @@ enum Value { case text(String), blob(Data), int(Int64), null }
 
 final class Database {
     private let db: OpaquePointer
-    init(_ url: URL?, readOnly:Bool = false) throws {
+    init(_ url: URL?, readOnly:Bool = false, create:Bool = true) throws {
         var handle: OpaquePointer?
-        let access = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+        let access = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | (create ? SQLITE_OPEN_CREATE : 0)
         guard sqlite3_open_v2(url?.path ?? ":memory:", &handle, access | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK,
               let handle else {
             let reason = handle.map { String(cString: sqlite3_errmsg($0)) } ?? String(localized: "无法打开数据库")
@@ -21,12 +21,21 @@ final class Database {
         sqlite3_busy_timeout(db, 5000)
     }
     deinit { sqlite3_close(db) }
+    // Read before another statement resets the error code. RAISE(ROLLBACK)
+    // aborts the whole batch and leaves no item savepoint to recover.
+    var canRollbackConstraint: Bool {
+        sqlite3_get_autocommit(db) == 0 && sqlite3_errcode(db) == SQLITE_CONSTRAINT
+    }
     /// Constrain only the connection inspecting an untrusted SQLite snapshot.
     func limitReadSize(_ bytes:Int) {
         sqlite3_limit(db,SQLITE_LIMIT_LENGTH,Int32(bytes))
     }
     private func check(_ result: Int32) throws {
-        guard result == SQLITE_OK else { throw NoteError.invalid(String(cString: sqlite3_errmsg(db))) }
+        guard result != SQLITE_OK else { return }
+        if Self.outOfSpace(result, system: sqlite3_system_errno(db)) {
+            throw CocoaError(.fileWriteOutOfSpace)
+        }
+        throw NoteError.invalid(String(cString: sqlite3_errmsg(db)))
     }
 
     func query<T>(_ sql: String, _ values: [Value] = [], read: (OpaquePointer) throws -> T) throws -> [T] {
@@ -49,10 +58,11 @@ final class Database {
         }
         var rows = [T]()
         while true {
-            switch sqlite3_step(statement) {
+            let step = sqlite3_step(statement)
+            switch step {
             case SQLITE_ROW: rows.append(try read(statement))
             case SQLITE_DONE: return rows
-            default: throw NoteError.invalid(String(cString: sqlite3_errmsg(db)))
+            default: try check(step)
             }
         }
     }

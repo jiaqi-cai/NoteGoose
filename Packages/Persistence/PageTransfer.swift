@@ -129,6 +129,9 @@ extension NotebookStore {
         let dst = Notebook(id:destination.id,title:destination.title,sourceHash:destination.sourceHash,pages:right,coverPageID:destination.coverPageID,contents:destination.contents)
         let peer = acting == src.id ? dst : src
         try db.run("UPDATE docs SET metadata=?,revision=revision+1 WHERE id=?",[.blob(try encoder.encode(peer)),.text(peer.id.uuidString)])
+        // The command dispatcher advances the acting notebook. Its peer must
+        // also publish the transferred page's order and visibility on undo/redo.
+        try syncStructureAfterEdit(document: peer.id, before: peer.id == source.id ? source : destination, after: peer)
         return acting == src.id ? src : dst
     }
 }

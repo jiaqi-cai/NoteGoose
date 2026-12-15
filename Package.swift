@@ -7,7 +7,7 @@ let package = Package(
     products: [
         .library(name: "DocumentThumbnail", targets: ["DocumentThumbnail"]),
         .library(name: "NoteModules", targets: [
-            "DocumentCore", "SearchEngine", "AudioEngine", "Persistence", "PDFEngine", "PDFTiles", "InkEngine", "EditorKit", "ExportEngine", "TextEngine", "ImageEngine", "ObjectEngine"
+            "DocumentCore", "SearchEngine", "AudioEngine", "Persistence", "InkSaving", "PDFEngine", "PDFTiles", "InkEngine", "EditorKit", "ExportEngine", "TextEngine", "ImageEngine", "ObjectEngine"
         ])
     ],
     targets: [
@@ -24,6 +24,7 @@ let package = Package(
         .target(name: "NativeDocumentIO", dependencies:["DocumentCore","NativeDocumentReader"], path:"Packages/NativeDocumentIO"),
         .target(name: "ZipArchive", path: "Packages/ZipArchive", publicHeadersPath: "include",
                 linkerSettings: [.linkedLibrary("z")]),
+        .target(name: "InkSaving", dependencies: ["DocumentCore", "Persistence"], path: "Packages/InkSaving"),
         .target(name: "Persistence", dependencies: ["AudioEngine", "ObjectEngine", "NativeDocumentIO", "NativeDocumentReader", "ImageEngine", "TextEngine", "DocumentCore", "CSQLite", "InkGeometry", "ZipArchive"], path: "Packages/Persistence"),
         .binaryTarget(name: "GoogleInkWindow", path: "Vendor/GoogleInkWindow.xcframework"),
         .target(name: "InkModel", path: "Packages/InkModel", publicHeadersPath: "include"),
@@ -35,7 +36,7 @@ let package = Package(
         .target(name: "EditorKit", dependencies: ["PDFTiles", "ObjectEngine", "ImageEngine", "TextEngine", "DocumentCore", "PDFEngine", "InkEngine", "InkGeometry"], path: "Packages/EditorKit"),
         .testTarget(name: "DataIntegrityTests", dependencies: [
             "CSQLite", "DocumentCore", "DocumentThumbnail", "ExportEngine", "ImageEngine",
-            "InkEngine", "InkGeometry", "NativeDocumentIO", "PDFEngine", "Persistence"
+            "InkEngine", "InkGeometry", "NativeDocumentIO", "PDFEngine", "Persistence", "InkSaving"
         ], path: "Tests/DataIntegrity")
     ], cxxLanguageStandard: .cxx20
 )

@@ -782,3 +782,7 @@
 "自动备份" = "Automatic Backup";
 "最近备份：" = "Latest backup: ";
 "成功备份后只保留最近 7 份，旧备份会自动删除。手动放入备份文件夹的其他文件不受影响。" = "Keep the seven most recent automatic backups. Older app-created backups are deleted. Other files you put in the folder are left alone.";
+"存储空间不足，清理后会自动保存" = "Storage is full. Saving will resume when you free up space.";
+"清理前请不要关闭 App" = "Keep the app open until you free up space.";
+"已保存到本机，正在同步" = "Saved on this iPad and syncing";
+"恢复页" = "Recovered page";

@@ -92,6 +92,10 @@ extension NotebookStore {
     }
 
     private var linksDirectory: URL { root.appendingPathComponent("DocumentLinks",isDirectory:true) }
+    // File coordination protects the package, but a failed operation can
+    // report its status after the coordinator releases the grant. Serialize
+    // local link replacement with status read-modify-write across all scenes.
+    private static let linkWriteLock = NSLock()
     private func linkURL(_ id: UUID) -> URL { linksDirectory.appendingPathComponent(id.uuidString) }
     func link(_ id: UUID) throws -> FileLink? {
         let url = linkURL(id)
@@ -105,7 +109,8 @@ extension NotebookStore {
         let link = FileLink(bookmark:bookmark,writer:writer,digest:digest,revision:revision,fileRevision:fileRevision ?? revision,
                             fileDocumentID:fileDocumentID,path:path,external:external ? true : nil,retired:retired,inkClock:inkClock)
         try FileManager.default.createDirectory(at:linksDirectory,withIntermediateDirectories:true)
-        try encoder.encode(link).write(to:linkURL(id),options:.atomic)
+        let data = try encoder.encode(link)
+        try Self.linkWriteLock.withLock { try data.write(to: linkURL(id), options: .atomic) }
     }
 
     public func syncBlockedReason(for id: UUID) throws -> String? {
@@ -113,13 +118,36 @@ extension NotebookStore {
     }
 
     public func markSyncBlocked(_ id: UUID, reason: String?) throws {
-        guard var value = try link(id) else { return }
-        value.blocked = reason
-        try encoder.encode(value).write(to: linkURL(id), options: .atomic)
+        _ = try markSyncBlocked(id, reason: reason, matching: nil)
+    }
+
+    private func markSyncBlocked(_ id: UUID, reason: String?, matching expected: FileLink?) throws -> Bool {
+        try Self.linkWriteLock.withLock {
+            guard var value = try link(id) else { return false }
+            if let expected {
+                guard value.writer == expected.writer, value.path == expected.path,
+                      value.digest == expected.digest, value.revision == expected.revision else { return false }
+            }
+            if value.blocked != reason {
+                value.blocked = reason
+                try encoder.encode(value).write(to: linkURL(id), options: .atomic)
+            }
+            return true
+        }
+    }
+
+    func recordingSyncBlock<T>(_ id: UUID, binding: FileLink, _ operation: () throws -> T) throws -> T {
+        do { return try operation() }
+        catch let blocked as SyncBlockedError {
+            if (try? markSyncBlocked(id, reason: blocked.reason, matching: binding)) == false {
+                throw NoteError.invalid("另一窗口已更新文稿，请重试")
+            }
+            throw blocked
+        }
     }
 
     private func unbind(_ id: UUID) throws {
-        try FileManager.default.removeItem(at:linkURL(id))
+        try Self.linkWriteLock.withLock { try FileManager.default.removeItem(at: linkURL(id)) }
         discardSearchIndex(for:id)
     }
 
@@ -130,6 +158,31 @@ extension NotebookStore {
     public func hasUnpublishedEdits(_ id:UUID) throws -> Bool {
         guard let binding = try link(id) else { return true }
         return try revision(id) != binding.revision || hasPending(for: id)
+    }
+
+    func unpublishedWorkingDocumentIDs() throws -> [UUID] {
+        // Do not resolve a bookmark or read an external manifest at startup.
+        // A broken checkpoint must not prevent recovery of the other books.
+        struct Checkpoint: Decodable {
+            let revision: Int
+            let blocked: String?
+        }
+        let rows = try db.query("""
+            SELECT docs.id, docs.revision, doc_sync.pending IS NOT NULL
+            FROM docs JOIN library ON library.doc=docs.id
+            LEFT JOIN doc_sync ON doc_sync.doc=docs.id
+            WHERE library.trashed=0
+            """) { row in
+                (UUID(uuidString: String(cString: sqlite3_column_text(row, 0))),
+                 Int(sqlite3_column_int64(row, 1)), sqlite3_column_int(row, 2) != 0)
+            }
+        return try rows.compactMap { id, revision, pending in
+            try Task.checkCancellation()
+            guard let id, let data = try? Data(contentsOf: linkURL(id), options: .mappedIfSafe),
+                  let binding = try? decoder.decode(Checkpoint.self, from: data), binding.blocked == nil,
+                  revision != binding.revision || pending else { return nil }
+            return id
+        }
     }
 
     private func existingBinding(at url: URL, preferred: UUID) throws -> (UUID,FileLink)? {
@@ -190,7 +243,9 @@ extension NotebookStore {
     /// replace an unrelated file, including a name collision during migration.
     public func createWorkingFile(_ id: UUID, in folder: URL, external:Bool = false) throws -> URL {
         if let existing = try workingFile(for:id) { try saveWorkingFile(id); return existing }
-        let snapshot = try snapshot(id), position = try readingPosition(for:id)
+        let (snapshot, state) = try captureForPublication(id) { try readSnapshot(id) }
+        let structure = try publicationStructure(snapshot, state: state)
+        let position = try readingPosition(for:snapshot.document)
         let fm = FileManager.default
         let stem = Self.documentFilename(snapshot.document.title)
         let access = external && folder.startAccessingSecurityScopedResource()
@@ -233,7 +288,7 @@ extension NotebookStore {
             let file = directory.appendingPathComponent(name + NotebookFileKind.working.suffix,isDirectory:true)
             let temp = directory.appendingPathComponent("."+UUID().uuidString,isDirectory:true)
             defer { try? fm.removeItem(at:temp) }
-            let structure = try structurePublication(for:id)
+            try Self.beforeWorkingFileWrite?()
             let state = try NotebookFilePackage.write(snapshot,at:temp,replacing:nil,writer:writer,position:position,pdf:asset,image:imageURL,audio:audioURL,
                                                       pageStructure:structure.data,extraResources:structure.resources)
             try fm.moveItem(at:temp,to:file)
@@ -280,13 +335,18 @@ extension NotebookStore {
     public func refreshExternalInk(_ id:UUID) throws -> Set<UUID> {
         guard let url = try externalWorkingFile(for:id), let binding = try link(id),
               try revision(id) == binding.revision || hasPending(for: id) else { return [] }
-        if let received = try reconcileCloud(id,at:url,binding:binding,receiveOnly:true) {
+        let cloud = try recordingSyncBlock(id, binding: binding) {
+            try reconcileCloud(id,at:url,binding:binding,receiveOnly:true)
+        }
+        if let received = cloud {
             if try hasUnpublishedEdits(id) { return received }
             return received.union(try reconcileVersions(id,at:url))
         }
-        return try Self.readSelectedFile(url) { file in
-            let state = try NotebookFilePackage.read(file)
-            return try acceptInk(id,binding:binding,file:file,url:url,state:state,publishing:false) ?? []
+        return try recordingSyncBlock(id, binding: binding) {
+            try Self.readSelectedFile(url) { file in
+                let state = try NotebookFilePackage.read(file)
+                return try acceptInk(id,binding:binding,file:file,url:url,state:state,publishing:false) ?? []
+            }
         }
     }
 
@@ -295,7 +355,14 @@ extension NotebookStore {
     }
 
     public func saveWorkingFileReceivingInk(_ id: UUID) throws -> Set<UUID> {
+        try Task.checkCancellation()
         guard let binding = try link(id) else { throw NoteError.invalid("工作文稿未发布") }
+        return try recordingSyncBlock(id, binding: binding) {
+            try saveWorkingFileReceivingInk(id, binding: binding)
+        }
+    }
+
+    private func saveWorkingFileReceivingInk(_ id: UUID, binding: FileLink) throws -> Set<UUID> {
         let url = try binding.url()
         if binding.external == true, !LocalDocuments.isOutsideDocuments(url),
            !LocalDocuments.contains(url,in:LocalDocuments.home(for:root)) {
@@ -321,7 +388,7 @@ extension NotebookStore {
             return []
         }) { return changed }
         return try Self.coordinatedWrite(url) { file in
-            guard let link = try self.link(id), link.writer == binding.writer,
+            guard let link = try self.link(id), link.writer == binding.writer, try !hasPending(for: id),
                   try link.url().standardizedFileURL.resolvingSymlinksInPath().path == file.standardizedFileURL.resolvingSymlinksInPath().path else {
                 throw NoteError.invalid("工作文稿未发布")
             }
@@ -345,13 +412,15 @@ extension NotebookStore {
                 }
             } else {
                 let position = try readingPosition(for:id)
-                let structure = try structurePublication(for:id)
-                if old.manifest.document.id == id, let result = try updateWrittenPages(id,in:file,old:old,writer:link.writer,position:position,pageStructure:structure.data) {
+                if old.manifest.document.id == id, let result = try updateWrittenPages(id,in:file,old:old,writer:link.writer,position:position) {
                     state = result
                 } else {
-                    let snapshot = try snapshot(id)
+                    let (snapshot, mergeState) = try captureForPublication(id) { try readSnapshot(id) }
+                    let position = try readingPosition(for: snapshot.document)
+                    let structure = try publicationStructure(snapshot, state: mergeState)
                     let clock = try clockForFullSave(snapshot,from:old,link:link)
                     clockArchive = clock
+                    try Self.beforeWorkingFileWrite?()
                     state = try NotebookFilePackage.write(snapshot,at:file,replacing:old,writer:link.writer,position:position,pdf:asset,image:imageURL,audio:audioURL,pageInkClocks:clock?.pages,
                                                           pageStructure:structure.data,extraResources:structure.resources)
                 }
@@ -390,9 +459,41 @@ extension NotebookStore {
         return ReadingPosition(pageID:original.pages[index].id,point:position.point,alignment:position.alignment,zoom:position.zoom)
     }
 
+    /// The revision, page payloads and causal history must come from the same
+    /// WAL snapshot. File coordination and provider writes never hold this read.
+    private func captureForPublication<T>(_ id: UUID, read: () throws -> T) throws -> (T, SyncDocumentState) {
+        let (value, state, initialRevision) = try db.transaction(write: false) { () -> (T, SyncDocumentState, Int?) in
+            let value = try read()
+            if let state = try loadMergeState(for: id) { return (value, state, nil) }
+            return (value, try ensureMergeState(for: id, persist: false), try revision(id))
+        }
+        if let initialRevision {
+            // A new or legacy notebook may not have its first clock yet. Never
+            // replace history that the editor installed while preparing it.
+            try db.transaction {
+                guard try revision(id) == initialRevision else { throw NoteError.invalid("文稿在保存期间改变，请重试") }
+                if let current = try loadMergeState(for: id) {
+                    guard current == state else { throw NoteError.invalid("文稿在保存期间改变，请重试") }
+                } else {
+                    try saveMergeState(state, for: id)
+                }
+            }
+        }
+        return (value, state)
+    }
+
+    private func publicationStructure(_ snapshot: DocumentSnapshot, state: SyncDocumentState) throws
+        -> (data: Data, resources: [(kind: String, hash: String)]) {
+        let archive = try projectedStructureArchive(note: snapshot.document, revision: snapshot.revision, state: state,
+            pages: snapshot.pages, audio: snapshot.audio, cues: snapshot.cues, allowLegacyLocalOrder: true)
+        return try structurePublicationData(for: archive, audio: snapshot.audio)
+    }
+
     private func updateWrittenPages(_ id: UUID, in file: URL, old: NotebookFilePackage.State, writer: UUID,
-                                    position: ReadingPosition?, pageStructure: Data) throws -> NotebookFilePackage.State? {
-        let update = try db.transaction(write:false) { () -> (pages: [CommittedPage], revision: Int, cues: [AudioCue]?)? in
+                                    position: ReadingPosition?) throws -> NotebookFilePackage.State? {
+        guard let base = try Self.readStructure(old.manifest, in: file) else { return nil }
+        let (update, state) = try captureForPublication(id) { () -> (pages: [CommittedPage], revision: Int, cues: [AudioCue]?)? in
+            guard try notebook(id) == old.manifest.document else { return nil }
             let current = try revision(id), previous = old.manifest.revision
             guard current >= previous else { throw NoteError.invalid("本机内容早于文件，未覆盖文稿") }
             if current == previous && position == old.manifest.readingPosition {
@@ -426,8 +527,13 @@ extension NotebookStore {
             try NotebookFilePackage.verifyObjects(old, in: file)
             return old
         }
+        let audio = old.manifest.audio ?? []
+        let projection = try projectedStructureArchive(note: old.manifest.document, revision: update.revision,
+            state: state, pages: update.pages, audio: audio, cues: update.cues ?? [], reusing: base)
+        let structure = try structurePublicationData(for: projection, audio: audio)
+        try Self.beforeWorkingFileWrite?()
         return try NotebookFilePackage.update(old,at:file,pages:update.pages,revision:update.revision,cues:update.cues,
-                                              writer:writer,position:position,pageStructure:pageStructure)
+                                              writer:writer,position:position,pageStructure:structure.data)
     }
 
     /// Resolve by file location, not embedded UUID: a Files duplicate initially
@@ -456,14 +562,10 @@ extension NotebookStore {
         if !importedCopy, !inHome,
            let (id,binding) = try existingBinding(at:url,preferred:UUID()),
            try Self.cloudPath(url) != nil || hasPending(for: id) {
-            do {
-                if try reconcileCloud(id,at:url,binding:binding,opening:true) != nil {
-                    return try adoptFileName(id,at:url)
-                }
-            } catch let blocked as SyncBlockedError {
-                try markSyncBlocked(id, reason: blocked.reason)
-                throw blocked
+            let cloud = try recordingSyncBlock(id, binding: binding) {
+                try reconcileCloud(id,at:url,binding:binding,opening:true)
             }
+            if cloud != nil { return try adoptFileName(id,at:url) }
         }
         // Another scene can publish a new anchor without changing the document
         // revision. Read the manifest, local binding and objects under one grant.

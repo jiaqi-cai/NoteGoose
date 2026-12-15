@@ -6,7 +6,7 @@ Run this command from the directory containing `Package.swift` on an Apple silic
 swift test -c release --filter DataIntegrityTests
 ```
 
-Expect **76 XCTest cases with zero failures and zero skips**. Each case creates its own temporary library and generates the documents, images or PDFs it needs. The tests run offline, without a signing identity, simulator, iPad or personal notebooks.
+Expect **107 XCTest cases with zero failures and zero skips**. Each case creates its own temporary library and generates the documents, images or PDFs it needs. The tests run offline, without a signing identity, simulator, iPad or personal notebooks.
 
 ## What the tests check
 
@@ -31,6 +31,10 @@ Expect **76 XCTest cases with zero failures and zero skips**. Each case creates 
 | [Interrupted ink updates](Tests/DataIntegrity/CloudInkPendingTests.swift) | 10 | Recovery verifies exact file contents after interruptions, corrupted objects and edits from a third writer. |
 | [Pending update size](Tests/DataIntegrity/CloudPendingSizeTests.swift) | 1 | A one-page edit in a 24-page notebook stages the changed objects and keeps the database record small. |
 | [Other file providers](Tests/DataIntegrity/ProviderPendingTests.swift) | 2 | Concurrent changes and interrupted updates survive outside iCloud Drive. |
+| [Ink journal and retries](Tests/DataIntegrity/InkSaveQueueTests.swift) | 11 | New strokes reach the journal during a stalled commit. Interrupted saves replay exactly once. Only a full journal volume triggers the storage warning. |
+| [Stroke isolation](Tests/DataIntegrity/QueuedInkTests.swift) | 7 | One rejected row cannot roll back good strokes. Deleted pages, transferred pages, trash, undo and audio links retain the correct ink. |
+| [Background publication](Tests/DataIntegrity/BackgroundPublicationTests.swift) | 7 | A suspended provider cannot block a local commit or acknowledge a newer revision. Restart finds unpublished changes without opening external files. |
+| [Concurrent imports](Tests/DataIntegrity/ImportConcurrencyTests.swift) | 6 | Local saves continue during PDF inspection and ZIP extraction. Duplicate delivery, cancellation, interrupted staging and tampered resources are covered. |
 
 ## Concurrent ZIP extraction
 
@@ -40,9 +44,9 @@ Run the [ZIP regression test](Tools/check_zip_concurrency.py) with Python 3.9 or
 python3 -B Tools/check_zip_concurrency.py
 ```
 
-The test builds the C library in a temporary directory and calls `ng_unzip` directly. For each of Stored and Deflate, Python first verifies eight distinct 8 MiB payloads and their CRCs. Expect 8/8 serial and 16/16 parallel calls per method, with zero CRC failures and zero incorrect outputs. Each parallel round starts eight workers together and checks the extracted bytes against the original SHA-256 digests in separate directories.
+The test builds the C library in a temporary directory and calls `ng_unzip` and `ng_unzip_status` directly. For each of Stored and Deflate, Python first verifies eight distinct 8 MiB payloads and their CRCs. Expect 8/8 serial and 16/16 parallel calls per method, with zero CRC failures and zero incorrect outputs. Each parallel round starts eight workers together and checks the extracted bytes against the original SHA-256 digests in separate directories.
 
-The test also covers mixed archives, cancellation during a write, path traversal, the extraction budget and invalid CRCs. It runs separately from the 76 Swift tests.
+The test also covers mixed archives, cancellation during a write, path traversal, the extraction budget and invalid CRCs. These checks use the numeric status codes declared in `zip_archive.h`. It runs separately from the 107 Swift tests.
 
 ## Scope
 

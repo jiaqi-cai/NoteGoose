@@ -94,6 +94,7 @@ extension NotebookStore {
             published = disk
         } else {
             guard disk.digest == pending.baseDigest else { throw NativePackage.invalid }
+            try Self.beforeWorkingFileWrite?()
             if let generation = pending.stage {
                 published = try NotebookFilePackage.installStaged(stageURL(generation), digest: pending.targetDigest,
                                                                  replacing: disk, at: actual)

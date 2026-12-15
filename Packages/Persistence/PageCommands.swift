@@ -925,6 +925,46 @@ extension NotebookStore {
 }
 
 extension NotebookStore {
+    // The caller owns the queued stroke's savepoint. Keep the source UUID in
+    // the journal so reopening, renaming a bookmark or reordering sheets cannot
+    // accidentally route later strokes into a different recovery page.
+    func inkRecoveryPage(for captured: NotePage, in note: Notebook) throws -> NotePage {
+        let owner = Value.text(note.id.uuidString), source = Value.text(captured.id.uuidString)
+        let previous = try db.query("""
+            SELECT detail FROM operations
+            WHERE doc=? AND command='recoverInkPage' AND target=? AND undoneBy IS NULL
+            ORDER BY revision DESC
+            """, [owner, source]) {
+                try decoder.decode(PageOperation.self, from: Database.data($0)).focus
+            }
+        for id in previous {
+            if let page = note.pages.first(where: { $0.id == id && $0.physicalMapping == captured.physicalMapping }) {
+                return page
+            }
+        }
+        guard let anchor = note.pages.last?.id else { throw NoteError.invalid("页面同步记录缺失") }
+        let bookmark = ReadingBookmark(title: String(localized: "恢复页"),
+            point: Point(captured.physicalMapping.width / 2, captured.physicalMapping.height / 2),
+            alignment: Point(0.5, 0.5), zoom: 1)
+        let page = NotePage(mapping: captured.mapping, sourceIndex: nil, template: .blank,
+                            originalMapping: captured.originalMapping, retainedCrop: captured.retainedCrop)
+            .withBookmarks([bookmark])
+        try bookmark.validate(on: page)
+        let updated = Notebook(id: note.id, title: note.title, sourceHash: note.sourceHash,
+                               pages: note.pages + [page], coverPageID: note.coverPageID, contents: note.contents)
+        let operation = PageOperation(request: .insert(relativeTo: anchor, side: .after, template: .blank),
+                                      focus: page.id, inverse: .removeBatch([page.id], anchor: anchor))
+        try db.run("INSERT INTO pages(id,doc) VALUES(?,?)", [.text(page.id.uuidString), owner])
+        try db.run("UPDATE docs SET metadata=?,revision=revision+1 WHERE id=?",
+                   [.blob(try encoder.encode(updated)), owner])
+        try db.run("""
+            INSERT INTO operations(id,doc,revision,command,target,detail)
+            SELECT ?,id,revision,'recoverInkPage',?,? FROM docs WHERE id=?
+            """, [.text(UUID().uuidString), source, .blob(try encoder.encode(operation)), owner])
+        try syncStructureAfterEdit(document: note.id, before: note, after: updated)
+        return page
+    }
+
     // Deleting a page, moving it to another document or undoing its creation
     // preserves cover/outline targets so they can come back on undo or redo.
     // Consult the journal only when a target is absent from the current pages.
@@ -933,7 +973,7 @@ extension NotebookStore {
         var ids = Set<UUID>()
         _ = try db.query("""
             SELECT detail FROM operations WHERE doc=? AND detail IS NOT NULL AND command IN
-            ('deletePage','deletePages','transferPages','copyPage','copyPages','insertPage','insertTemplate','insertPDFPages')
+            ('deletePage','deletePages','transferPages','copyPage','copyPages','insertPage','insertTemplate','insertPDFPages','recoverInkPage')
             """,[.text(document.uuidString)]) { row in
             let op = try decoder.decode(PageOperation.self,from:Database.data(row))
             switch op.inverse {

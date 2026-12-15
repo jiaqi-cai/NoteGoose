@@ -105,25 +105,37 @@ extension NotebookStore {
     /// extension, folders and ZIP archives. Individual failures never abort
     /// the rest of the batch, and sources are only retired after the package
     /// has been read back successfully.
-    public func importDocuments(_ requests: [DocumentImportRequest],
+    public nonisolated func importDocuments(_ requests: [DocumentImportRequest],
                                 inspectPDF: @escaping @Sendable (URL) throws -> [NotePage],
                                 allowsPDFVersion: @escaping @Sendable (URL) throws -> Bool = { _ in true },
                                 recover: (@Sendable (Error) async throws -> Bool)? = nil,
                                 progress: @escaping @Sendable (DocumentImportProgress) -> Void = { _ in }) async -> DocumentImportReport {
-        let context = ImportContext(store: self, inspectPDF: inspectPDF, allowsPDFVersion: allowsPDFVersion, recover: recover, progress: progress)
-        return await context.run(requests)
+        // A batch owns its directory walk, provider waits and ZIP decompression.
+        // Keep the writer available to the editor, including during cancellation.
+        let worker = Task.detached(priority: .utility) {
+            let context = ImportContext(store: self, inspectPDF: inspectPDF,
+                                        allowsPDFVersion: allowsPDFVersion, recover: recover, progress: progress)
+            return await context.run(requests)
+        }
+        return await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
     }
 
     /// Called on launch and before an automatic import, off the UI thread.
     public nonisolated func purgeImportedOriginals() {
+        ImportWorkspace.purgeAbandoned(in: root)
         OriginalRetention(library:root,documents:.documentsDirectory).purge()
     }
+}
 
+private extension ImportContext {
     /// Packages are leaves. Expansion is only for user-visible folders and for
     /// a freshly extracted ZIP in private storage.
-    fileprivate func importEngineDirectory(_ source: URL, into destination: URL, policy: DocumentImportRequest.SourcePolicy,
-                                           deduplicate: Bool, context: ImportContext) async {
-        let fm = FileManager.default
+    func importEngineDirectory(_ source: URL, into destination: URL, policy: DocumentImportRequest.SourcePolicy,
+                               deduplicate: Bool) async {
         let name = NotebookStore.documentFilename(source.lastPathComponent)
         let target = ImportPaths.existingDirectory(destination.appendingPathComponent(name,isDirectory:true))
         // The selected parent may be the source's own parent. Check the
@@ -137,21 +149,21 @@ extension NotebookStore {
             guard !output.starts(with:input), !input.starts(with:output) else {
                 throw NoteError.invalid("请另选目标文件夹，不能导入到原文件夹或其子文件夹")
             }
-            try context.prepareDestination(target)
-        } catch { context.fail(source.lastPathComponent,error); return }
+            try prepareDestination(target)
+        } catch { fail(source.lastPathComponent,error); return }
 
         let sourcePath = source.standardizedFileURL.resolvingSymlinksInPath().path
         guard let enumerator = fm.enumerator(at:source,includingPropertiesForKeys:[.isDirectoryKey,.isSymbolicLinkKey,.fileSizeKey],
                                               options:[.skipsHiddenFiles]) else {
-            context.fail(source.lastPathComponent,NoteError.invalid("无法读取文件夹"))
+            fail(source.lastPathComponent,NoteError.invalid("无法读取文件夹"))
             return
         }
         while let item = enumerator.nextObject() as? URL {
-            if context.canceled || Task.isCancelled { context.canceled = true; return }
+            if canceled || Task.isCancelled { canceled = true; return }
             let values = try? item.resourceValues(forKeys:[.isDirectoryKey,.isSymbolicLinkKey])
             if values?.isSymbolicLink == true {
                 enumerator.skipDescendants()
-                context.skip(item.lastPathComponent,String(localized: "符号链接不会导入"))
+                skip(item.lastPathComponent,String(localized: "符号链接不会导入"))
                 continue
             }
             let itemPath = item.standardizedFileURL.resolvingSymlinksInPath().path
@@ -163,37 +175,36 @@ extension NotebookStore {
                 let ext = item.pathExtension.lowercased()
                 if NotebookFileKind.resolve(ext) == .working {
                     enumerator.skipDescendants()
-                    await context.importPackage(item,destination:destinationDirectory,policy:policy,deduplicate:deduplicate)
+                    await importPackage(item,destination:destinationDirectory,policy:policy,deduplicate:deduplicate)
                 } else if ext == "zip" {
                     enumerator.skipDescendants()
-                    await importEngineZIP(item,into:destinationDirectory,policy:policy,deduplicate:deduplicate,
-                                          delivery:nil,context:context)
+                    await importEngineZIP(item,into:destinationDirectory,policy:policy,deduplicate:deduplicate)
                 } else {
-                    do { try context.prepareDestination(destinationDirectory) }
-                    catch { context.fail(item.lastPathComponent,error) }
+                    do { try prepareDestination(destinationDirectory) }
+                    catch { fail(item.lastPathComponent,error) }
                 }
             } else {
-                await context.importFile(item,destination:destinationDirectory,policy:policy,deduplicate:deduplicate,delivery:nil)
+                await importFile(item,destination:destinationDirectory,policy:policy,deduplicate:deduplicate,delivery:nil)
             }
         }
-        if policy == .quarantine, !context.canceled, !Task.isCancelled {
+        if policy == .quarantine, !canceled, !Task.isCancelled {
             ImportPaths.removeEmptyDirectories(source)
         }
     }
 
-    fileprivate func importEngineZIP(_ source: URL, into destination: URL, policy: DocumentImportRequest.SourcePolicy,
-                                     deduplicate: Bool, delivery: NotebookStore.Delivery?, context: ImportContext) async {
-        guard context.zipDepth < 3 else {
-            context.fail(source.lastPathComponent,NoteError.invalid("ZIP 嵌套层级过深"))
+    func importEngineZIP(_ source: URL, into destination: URL, policy: DocumentImportRequest.SourcePolicy,
+                         deduplicate: Bool) async {
+        guard zipDepth < 3 else {
+            fail(source.lastPathComponent,NoteError.invalid("ZIP 嵌套层级过深"))
             return
         }
-        let fm = FileManager.default
-        let staging = context.staging.appendingPathComponent(UUID().uuidString,isDirectory:true)
         let original = policy == .quarantine ? try? OriginalRetention.capture(source) : nil
-        context.report(.extracting,source.lastPathComponent)
-        do { try fm.createDirectory(at:staging,withIntermediateDirectories:false) }
-        catch { context.fail(source.lastPathComponent,error); return }
-        defer { try? fm.removeItem(at:staging) }
+        report(.extracting,source.lastPathComponent)
+        let workspace: ImportWorkspace
+        do { workspace = try ImportWorkspace(library: store.root) }
+        catch { fail(source.lastPathComponent,error); return }
+        defer { workspace.remove() }
+        let staging = workspace.directory
         let extraction = Progress(totalUnitCount:-1)
         do {
             try await withTaskCancellationHandler {
@@ -201,68 +212,115 @@ extension NotebookStore {
             } onCancel: { extraction.cancel() }
             try Task.checkCancellation()
         } catch is CancellationError {
-            context.cancel()
+            cancel()
             return
         } catch {
-            context.fail(source.lastPathComponent,error)
+            fail(source.lastPathComponent,error)
             return
         }
-        let failuresBefore = context.failures.count
-        let skippedBefore = context.skipped.count, importedBefore = context.imported.count
-        context.zipDepth += 1
-        defer { context.zipDepth -= 1 }
+        let failuresBefore = failures.count
+        let skippedBefore = skipped.count, importedBefore = imported.count
+        zipDepth += 1
+        defer { zipDepth -= 1 }
 
         do {
             let roots = try fm.contentsOfDirectory(at:staging,includingPropertiesForKeys:[.isDirectoryKey,.isSymbolicLinkKey],
                                                    options:[.skipsHiddenFiles])
             if roots.isEmpty {
-                context.skip(source.lastPathComponent,String(localized: "ZIP 中没有文件"))
+                skip(source.lastPathComponent,String(localized: "ZIP 中没有文件"))
             } else if roots.count == 1, let only = roots.first,
                       try only.resourceValues(forKeys:[.isDirectoryKey]).isDirectory == true {
                 if NotebookFileKind.resolve(only.pathExtension) == .working {
-                    await context.importPackage(only,destination:destination,policy:.keep,deduplicate:deduplicate)
+                    await importPackage(only,destination:destination,policy:.keep,deduplicate:deduplicate)
                 } else {
-                    await importEngineDirectory(only,into:destination,policy:.keep,deduplicate:deduplicate,context:context)
+                    await importEngineDirectory(only,into:destination,policy:.keep,deduplicate:deduplicate)
                 }
             } else if roots.count == 1, let only = roots.first {
-                await context.importFile(only,destination:destination,policy:.keep,deduplicate:deduplicate,delivery:nil)
+                await importFile(only,destination:destination,policy:.keep,deduplicate:deduplicate,delivery:nil)
             } else {
                 let folder = ImportPaths.existingDirectory(destination.appendingPathComponent(
                     NotebookStore.documentFilename(source.deletingPathExtension().lastPathComponent),isDirectory:true))
-                try context.prepareDestination(folder)
+                try prepareDestination(folder)
                 for root in roots.sorted(by:{ $0.lastPathComponent < $1.lastPathComponent }) {
-                    if context.canceled || Task.isCancelled { context.canceled = true; break }
+                    if canceled || Task.isCancelled { canceled = true; break }
                     let isDirectory = try root.resourceValues(forKeys:[.isDirectoryKey]).isDirectory == true
                     if isDirectory, NotebookFileKind.resolve(root.pathExtension) == .working {
-                        await context.importPackage(root,destination:folder,policy:.keep,deduplicate:deduplicate)
+                        await importPackage(root,destination:folder,policy:.keep,deduplicate:deduplicate)
                     } else if isDirectory {
-                        await importEngineDirectory(root,into:folder,policy:.keep,deduplicate:deduplicate,context:context)
+                        await importEngineDirectory(root,into:folder,policy:.keep,deduplicate:deduplicate)
                     } else {
-                        await context.importFile(root,destination:folder,policy:.keep,deduplicate:deduplicate,delivery:nil)
+                        await importFile(root,destination:folder,policy:.keep,deduplicate:deduplicate,delivery:nil)
                     }
                 }
             }
         } catch {
-            context.fail(source.lastPathComponent,error)
+            fail(source.lastPathComponent,error)
         }
-        if context.failures.count == failuresBefore, context.skipped.count == skippedBefore,
-           context.imported.count > importedBefore, !context.canceled, !Task.isCancelled {
-            context.retire(source,policy,original)
+        if failures.count == failuresBefore, skipped.count == skippedBefore,
+           imported.count > importedBefore, !canceled, !Task.isCancelled {
+            retire(source,policy,original)
         } else if policy == .quarantine {
-            context.sourceWarnings.append(source.lastPathComponent+String(localized: " 保留在收件位置：部分内容导入失败，可修正后重试"))
+            sourceWarnings.append(source.lastPathComponent+String(localized: " 保留在收件位置：部分内容导入失败，可修正后重试"))
         }
     }
 }
 
-/// State is confined to the NotebookStore actor for one batch. The class only
-/// lets recursive helpers share counters across awaits.
-private final class ImportContext: @unchecked Sendable {
+/// Keep the deduplication lookup and publication in order across windows. Only
+/// matching names in the same library and output directory wait for each other.
+private actor PDFImportReservations {
+    static let shared = PDFImportReservations()
+
+    struct Key: Hashable, Sendable {
+        let library, destination, stem: String
+    }
+
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
+    // An empty queue means a caller owns the reservation.
+    private var queues: [Key: [Waiter]] = [:]
+
+    func acquire(_ key: Key) async throws {
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                } else if queues[key] != nil {
+                    queues[key]?.append(Waiter(id: id, continuation: continuation))
+                } else {
+                    queues[key] = []
+                    continuation.resume()
+                }
+            }
+        } onCancel: {
+            Task { await self.cancel(key, id: id) }
+        }
+    }
+
+    private func cancel(_ key: Key, id: UUID) {
+        guard let index = queues[key]?.firstIndex(where: { $0.id == id }) else { return }
+        queues[key]?.remove(at: index).continuation.resume(throwing: CancellationError())
+    }
+
+    func release(_ key: Key) {
+        if queues[key]?.isEmpty == false {
+            queues[key]?.removeFirst().continuation.resume()
+        } else {
+            queues[key] = nil
+        }
+    }
+}
+
+/// One sequential task owns the counters and callbacks of a recursive batch.
+private final class ImportContext {
     let store: NotebookStore
     let inspectPDF: @Sendable (URL) throws -> [NotePage]
     let allowsPDFVersion: @Sendable (URL) throws -> Bool
     let recover: (@Sendable (Error) async throws -> Bool)?
     let progress: @Sendable (DocumentImportProgress) -> Void
-    let staging: URL
     var imported = [ImportedDocument]()
     var skipped = [String]()
     var failures = [DocumentImportFailure]()
@@ -285,7 +343,6 @@ private final class ImportContext: @unchecked Sendable {
         self.allowsPDFVersion = allowsPDFVersion
         self.recover = recover
         self.progress = progress
-        staging = store.root.appendingPathComponent("ImportStaging",isDirectory:true)
     }
 
     /// A password challenge or a provider operation can suspend the batch.
@@ -328,11 +385,7 @@ private final class ImportContext: @unchecked Sendable {
     }
 
     func run(_ requests: [DocumentImportRequest]) async -> DocumentImportReport {
-        let fm = FileManager.default
-        do {
-            try fm.createDirectory(at:staging,withIntermediateDirectories:true)
-            if requests.contains(where:{ $0.policy == .quarantine }) { purgeHistory() }
-        } catch { fail(String(localized: "导入暂存目录"),error) }
+        if requests.contains(where:{ $0.policy == .quarantine }) { purgeHistory() }
         report(.preparing,String(localized: "准备导入"))
         for request in requests {
             if canceled || Task.isCancelled { canceled = true; break }
@@ -353,8 +406,8 @@ private final class ImportContext: @unchecked Sendable {
                 }
             }
             if request.url.pathExtension.lowercased() == "zip" {
-                await store.importEngineZIP(request.url,into:request.destination,policy:request.policy,
-                                            deduplicate:request.deduplicate,delivery:request.delivery,context:self)
+                await importEngineZIP(request.url,into:request.destination,policy:request.policy,
+                                      deduplicate:request.deduplicate)
             } else {
                 await importFile(request.url,destination:request.destination,policy:request.policy,
                                  deduplicate:request.deduplicate,delivery:request.delivery)
@@ -376,10 +429,9 @@ private final class ImportContext: @unchecked Sendable {
             if NotebookFileKind.resolve(source.pathExtension) == .working {
                 await importPackage(source,destination:destination,policy:policy,deduplicate:deduplicate)
             } else if source.pathExtension.lowercased() == "zip" {
-                await store.importEngineZIP(source,into:destination,policy:policy,deduplicate:deduplicate,
-                                            delivery:delivery,context:self)
+                await importEngineZIP(source,into:destination,policy:policy,deduplicate:deduplicate)
             } else {
-                await store.importEngineDirectory(source,into:destination,policy:policy,deduplicate:deduplicate,context:self)
+                await importEngineDirectory(source,into:destination,policy:policy,deduplicate:deduplicate)
             }
             return
         }
@@ -392,13 +444,20 @@ private final class ImportContext: @unchecked Sendable {
             if countsAsDocument, selectedIdentity != nil { try prepareDestination(destination) }
             switch ext {
             case "pdf":
-                if deduplicate, let hash = original?.digest ?? (try? NotebookStore.hash(source)) {
-                    let stem = NotebookStore.documentFilename(source.deletingPathExtension().lastPathComponent)
-                    let destinationPath = destination.standardizedFileURL.resolvingSymlinksInPath().path
+                let key = deduplicate ? PDFImportReservations.Key(
+                    library: store.root.standardizedFileURL.resolvingSymlinksInPath().path,
+                    destination: destination.standardizedFileURL.resolvingSymlinksInPath().path,
+                    stem: NotebookStore.documentFilename(source.deletingPathExtension().lastPathComponent)
+                ) : nil
+                if let key { try await PDFImportReservations.shared.acquire(key) }
+                defer { if let key { Task { await PDFImportReservations.shared.release(key) } } }
+                if let key {
+                    try Task.checkCancellation()
+                    let hash = try original?.digest ?? NotebookStore.readSelectedFile(source, ImportFileStamp.digest)
                     for note in try await store.notebooks()
-                        where note.sourceHash == hash && NotebookStore.documentFilename(note.title) == stem {
+                        where note.sourceHash == hash && NotebookStore.documentFilename(note.title) == key.stem {
                         guard let existing = try? await store.workingFile(for:note.id) else { continue }
-                        if existing.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path == destinationPath,
+                        if existing.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path == key.destination,
                            let state = try? NotebookFilePackage.read(existing), state.manifest.document.sourceHash == hash,
                            state.manifest.entries.contains(where:{ $0.kind == .pdf && $0.key == hash }),
                            (try? NotebookFilePackage.verifyObjects(state,in:existing)) != nil {
@@ -439,8 +498,7 @@ private final class ImportContext: @unchecked Sendable {
                                                  version:received.version,originalID:received.originalID))
                 retire(source,policy,original)
             case "zip":
-                await store.importEngineZIP(source,into:destination,policy:policy,deduplicate:deduplicate,
-                                            delivery:delivery,context:self)
+                await importEngineZIP(source,into:destination,policy:policy,deduplicate:deduplicate)
             case _ where NotebookFileKind.resolve(ext) == .backup:
                 skip(source.lastPathComponent,String(localized: "资料库备份请在维护页恢复"))
             default:
@@ -568,7 +626,7 @@ private final class ImportContext: @unchecked Sendable {
     private func verifyWorkingFile(_ note: Notebook, in destination: URL) async throws -> URL {
         try prepareDestination(destination)
         if try await store.workingFile(for:note.id) == nil {
-            _ = try await store.createWorkingFile(note.id,in:destination,external:selectedIdentity != nil)
+            _ = try await store.createWorkingFileInBackground(note.id,in:destination,external:selectedIdentity != nil)
         }
         guard let url = try await store.workingFile(for:note.id), fm.fileExists(atPath:url.path) else {
             throw NoteError.invalid("工作文稿未发布")

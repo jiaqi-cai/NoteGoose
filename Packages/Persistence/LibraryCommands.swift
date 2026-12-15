@@ -75,20 +75,25 @@ extension NotebookStore {
         }
     }
 
+    package static let didRestoreNotebook = Notification.Name("NoteGoose.didRestoreNotebook")
+
     public func perform(_ command: LibraryCommand) throws { try perform([command]) }
 
     public func perform(_ commands: [LibraryCommand]) throws {
         try db.transaction { for command in commands { try apply(command) } }
         // A batch may restore the same document before commit.
-        var discarded = Set<UUID>()
+        var discarded = Set<UUID>(), restored = Set<UUID>()
         for command in commands {
             switch command {
-            case .trash(let id): discarded.insert(id)
-            case .restore(let id): discarded.remove(id)
+            case .trash(let id): discarded.insert(id); restored.remove(id)
+            case .restore(let id): discarded.remove(id); restored.insert(id)
             default: break
             }
         }
         for id in discarded { discardSearchIndex(for:id) }
+        if !restored.isEmpty {
+            NotificationCenter.default.post(name: Self.didRestoreNotebook, object: root)
+        }
     }
 
     private func apply(_ command:LibraryCommand) throws {

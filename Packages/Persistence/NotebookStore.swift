@@ -5,7 +5,7 @@ import Foundation
 
 /// One finished stroke waiting for the database write. The file publication is
 /// separate so a slow provider never keeps later strokes outside SQLite.
-public struct PendingInk: Sendable {
+public struct PendingInk: Codable, Sendable {
     public let page: NotePage
     public let stroke: Stroke
     public let document: UUID
@@ -31,6 +31,7 @@ public actor NotebookStore {
         case afterBindBeforeClear
     }
     public nonisolated let root: URL
+    nonisolated let publicationConnection = PublicationConnection()
     public var structureFault: StructureFault?
     public func setStructureFault(_ fault: StructureFault?) { structureFault = fault }
     private var reader: Database?
@@ -57,6 +58,23 @@ public actor NotebookStore {
     }
     let encoder = PropertyListEncoder()
     let decoder = PropertyListDecoder()
+
+    /// Join an already-open library. A second migration or orphan sweep could
+    /// interfere with the editor while it is installing an attachment.
+    init(publicationRoot root: URL, readOnly: Bool = false) throws {
+        self.root = root
+        let connection = try Database(root.appendingPathComponent("notes.sqlite"), readOnly: readOnly, create: false)
+        guard try connection.query("PRAGMA user_version", read: { sqlite3_column_int($0, 0) }).first == 33,
+              try connection.query("PRAGMA journal_mode", read: { String(cString: sqlite3_column_text($0, 0)) }).first == "wal"
+        else { throw NoteError.invalid("资料库未就绪，暂时无法同步文稿") }
+        if !readOnly {
+            try connection.run("PRAGMA foreign_keys=ON")
+            try connection.run("PRAGMA synchronous=FULL")
+        }
+        db = connection
+        encoder.outputFormat = .binary
+    }
+
     public init(root: URL) throws {
         try self.init(root:root,migrationBackup:{ try $0.backup(to:$1) })
     }
@@ -396,54 +414,6 @@ public actor NotebookStore {
                    [.text(delivery.id.uuidString),.text(delivery.hash),.text(note.id.uuidString)])
     }
 
-    public func importPDF(_ url: URL, folder: UUID? = nil, delivery:Delivery? = nil, inspect: @Sendable (URL) throws -> [NotePage]) throws -> Notebook {
-        var uncommittedHash: String?
-        defer {
-            if let hash = uncommittedHash {
-                // COMMIT can fail after the move. Reacquire the writer lock and
-                // check all references in case another window now uses the file.
-                // If the database is unavailable the startup sweep retries.
-                try? db.transaction {
-                    let target = asset(hash)
-                    guard try !Self.vaultResources(in:db).contains(where:{ $0.0 == .pdf && $0.1 == hash }),
-                          try Self.hash(target) == hash else { return }
-                    try FileManager.default.removeItem(at:target)
-                }
-            }
-        }
-        let imported = try db.transaction {
-            try Task.checkCancellation()
-            if let prior = try delivered(delivery) { return prior }
-            let temporary = root.appendingPathComponent(UUID().uuidString + ".import")
-            defer { try? FileManager.default.removeItem(at: temporary) }
-            try Self.readSelectedFile(url) { try FileManager.default.copyItem(at:$0,to:temporary) }
-            try Task.checkCancellation()
-            let pages = try inspect(temporary)
-            try Task.checkCancellation()
-            guard !pages.isEmpty else { throw NoteError.invalid("文档没有页面") }
-            let hash = try Self.hash(temporary)
-            try Task.checkCancellation()
-            if let delivery,delivery.hash != hash { throw NoteError.invalid("分享 PDF 原件校验失败") }
-            let note = Notebook(title: delivery?.title ?? url.deletingPathExtension().lastPathComponent, sourceHash: hash, pages: pages)
-            let target = asset(hash)
-            let exists = FileManager.default.fileExists(atPath: target.path)
-            if exists {
-                guard try Self.hash(target) == hash else { throw NoteError.invalid("资源校验失败") }
-            }
-            try insert(note, folder: folder)
-            try recordDelivery(delivery,for:note)
-            // Until this point rollback only has to discard SQLite changes and
-            // our private copy. Never remove a vault file shared with another note.
-            try Task.checkCancellation()
-            if !exists {
-                try FileManager.default.moveItem(at: temporary, to: target)
-                uncommittedHash = hash
-            }
-            return note
-        }
-        uncommittedHash = nil
-        return imported
-    }
     func insert(_ note: Notebook, folder: UUID?) throws {
         try db.run("INSERT INTO docs(id,metadata,hash) VALUES(?,?,?)",
                    [.text(note.id.uuidString), .blob(try encoder.encode(note)), note.sourceHash.map(Value.text) ?? .null])
@@ -621,16 +591,18 @@ public actor NotebookStore {
             inkPageCache = (document,value,version)
             current = value
         }
+        try insert(placedInk(item, on: current), on: current.id, time: item.stamp)
+    }
+
+    func placedInk(_ item: PendingInk, on current: NotePage) throws -> Stroke {
+        let captured = item.page
         guard current.physicalMapping == captured.physicalMapping else { throw NoteError.invalid("笔迹目标页的原始坐标系已改变") }
         let before = captured.mapping, after = current.mapping
-        if before == after {
-            try insert(item.stroke,on:current.id,time:item.stamp)
-        } else {
-            let angle = Double(after.rotation-before.rotation) * .pi / 180
-            let origin = after.canonical(before.source(Point(0,0)))
-            let turned = try angle == 0 ? item.stroke : item.stroke.rotated(by:angle,around:Point(0,0))
-            try insert(turned.translated(by:origin),on:current.id,time:item.stamp)
-        }
+        if before == after { return item.stroke }
+        let angle = Double(after.rotation-before.rotation) * .pi / 180
+        let origin = after.canonical(before.source(Point(0,0)))
+        let turned = try angle == 0 ? item.stroke : item.stroke.rotated(by:angle,around:Point(0,0))
+        return try turned.translated(by:origin)
     }
 
     /// Import the recording as a new blank page, preserving this version's geometry.
@@ -643,7 +615,8 @@ public actor NotebookStore {
         }
         return note
     }
-    private func insert(_ stroke: Stroke, on page: UUID,time:AudioStamp? = nil) throws {
+    func insert(_ stroke: Stroke, on page: UUID, time: AudioStamp? = nil,
+                queuedReceipt: Data? = nil, deferStructure: Bool = false) throws {
         let id = Value.text(stroke.id.uuidString), pageID = Value.text(page.uuidString)
         let payload = try encoder.encode(stroke)
         if let existing = try db.query("SELECT payload FROM strokes WHERE id=? AND page=?", [id, pageID],
@@ -654,11 +627,11 @@ public actor NotebookStore {
         try db.run("INSERT INTO strokes VALUES(?,?,?)", [id, pageID, .blob(payload)])
         try db.run("UPDATE docs SET revision=revision+1 WHERE id=(SELECT doc FROM pages WHERE id=?)", [pageID])
         try db.run("""
-            INSERT INTO operations(id,doc,revision,command,target,inverse)
-            SELECT ?,id,revision,'addStroke',?,'removeStroke' FROM docs WHERE id=(SELECT doc FROM pages WHERE id=?)
-            """, [id, id, pageID])
+            INSERT INTO operations(id,doc,revision,command,target,inverse,detail)
+            SELECT ?,id,revision,'addStroke',?,'removeStroke',? FROM docs WHERE id=(SELECT doc FROM pages WHERE id=?)
+            """, [id, id, queuedReceipt.map(Value.blob) ?? .null, pageID])
         try linkOperation(stroke.id,on:page,stroke:stroke.id,time:time)
-        try bumpStructure(page: page)
+        if !deferStructure { try bumpStructure(page: page) }
     }
     public func strokes(on page: UUID) throws -> [Stroke] {
         try db.query("SELECT payload FROM ordered_ink WHERE page=? ORDER BY paintOrder,branchOrder", [.text(page.uuidString)]) {
@@ -689,24 +662,27 @@ public actor NotebookStore {
     }
 
     public func snapshot(_ documentID: UUID, pages selectedIDs: [UUID]? = nil) throws -> DocumentSnapshot {
-        try db.transaction(write: false) {
-            guard let (note, revision) = try db.query("SELECT metadata, revision FROM docs JOIN library ON doc=id WHERE id=? AND trashed=0", [.text(documentID.uuidString)], read: {
-                (try decoder.decode(Notebook.self, from: Database.data($0)), Int(sqlite3_column_int64($0, 1)))
-            }).first else { throw NoteError.invalid("找不到文档") }
-            let pages: [NotePage]
-            if let selectedIDs {
-                guard !selectedIDs.isEmpty, Set(selectedIDs).count == selectedIDs.count else { throw NoteError.invalid("导出选页为空或重复") }
-                let byID = Dictionary(uniqueKeysWithValues:note.pages.map { ($0.id,$0) })
-                pages = try selectedIDs.map { id in
-                    guard let page = byID[id] else { throw NoteError.invalid("导出选页已不存在") }
-                    return page
-                }
-            } else { pages = note.pages }
-            let selection = Notebook(id:note.id,title:note.title,sourceHash:note.sourceHash,pages:pages,coverPageID:note.coverPageID.flatMap { id in pages.contains(where:{ $0.id == id }) ? id : nil },contents:note.contents?.projected(onto:Set(pages.map(\.id))))
-            let audio = try audioClips(in:documentID)
-            let includedPages = Set(pages.map(\.id))
-            let cues = try audio.flatMap { try audioCues(for:$0.id) }.filter { includedPages.contains($0.page) }
-            return DocumentSnapshot(document:selection,revision:revision,pages:try pages.map(committedPage),audio:audio,cues:cues,tags:try tags(for:documentID))
-        }
+        try db.transaction(write: false) { try readSnapshot(documentID, pages: selectedIDs) }
+    }
+
+    /// For callers already holding a read snapshot of the same connection.
+    func readSnapshot(_ documentID: UUID, pages selectedIDs: [UUID]? = nil) throws -> DocumentSnapshot {
+        guard let (note, revision) = try db.query("SELECT metadata, revision FROM docs JOIN library ON doc=id WHERE id=? AND trashed=0", [.text(documentID.uuidString)], read: {
+            (try decoder.decode(Notebook.self, from: Database.data($0)), Int(sqlite3_column_int64($0, 1)))
+        }).first else { throw NoteError.invalid("找不到文档") }
+        let pages: [NotePage]
+        if let selectedIDs {
+            guard !selectedIDs.isEmpty, Set(selectedIDs).count == selectedIDs.count else { throw NoteError.invalid("导出选页为空或重复") }
+            let byID = Dictionary(uniqueKeysWithValues:note.pages.map { ($0.id,$0) })
+            pages = try selectedIDs.map { id in
+                guard let page = byID[id] else { throw NoteError.invalid("导出选页已不存在") }
+                return page
+            }
+        } else { pages = note.pages }
+        let selection = Notebook(id:note.id,title:note.title,sourceHash:note.sourceHash,pages:pages,coverPageID:note.coverPageID.flatMap { id in pages.contains(where:{ $0.id == id }) ? id : nil },contents:note.contents?.projected(onto:Set(pages.map(\.id))))
+        let audio = try audioClips(in:documentID)
+        let includedPages = Set(pages.map(\.id))
+        let cues = try audio.flatMap { try audioCues(for:$0.id) }.filter { includedPages.contains($0.page) }
+        return DocumentSnapshot(document:selection,revision:revision,pages:try pages.map(committedPage),audio:audio,cues:cues,tags:try tags(for:documentID))
     }
 }

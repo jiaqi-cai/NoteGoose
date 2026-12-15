@@ -77,7 +77,7 @@ Tap the magnifying glass to search PDF text and recognized handwriting. Handwrit
 
 ## One notebook on two iPads
 
-> **Upgrading to 0.5?** [Back up your library](#sharing-and-backups) and keep copies of your shared notebooks. Update every iPad that edits a notebook before opening it in 0.5. Once saved in the new v16 format, a working file will no longer open in 0.4.2 or earlier.
+> **Upgrading from 0.4.2 or earlier?** [Back up your library](#sharing-and-backups) and keep copies of your shared notebooks. Update every iPad that edits a notebook before opening it in 0.5.1. Working files saved in v16 require NoteGoose 0.5 or later. The update from 0.5 to 0.5.1 keeps the same working file format.
 
 1. In Files, put one `.notegoose` notebook in iCloud Drive. If it is already there, leave it in place.
 2. On each iPad, open NoteGoose and tap **the same file** in iCloud Drive. **Import a Copy** creates a separate notebook.
@@ -89,9 +89,11 @@ Tap the magnifying glass to search PDF text and recognized handwriting. Handwrit
 
 ## Saving and syncing
 
-NoteGoose saves each stroke to the local SQLite library first and updates the working file in the background. If a file provider is slow or unavailable, the app retries. After an interruption, it checks which changes reached the file before resuming.
+NoteGoose records finished strokes in a private journal on this iPad before adding them to the library. If a write is interrupted, the app retries automatically and replays the journal when the library reopens. A slow file provider can delay syncing while you continue writing. File updates run separately.
 
-**If syncing pauses**, keep both copies. Incompatible page geometry, differences in recordings during a page-list merge, or diverging older files without shared page history can prevent a safe merge. NoteGoose reports the problem and preserves the local and external versions. Before continuing, back up the library on each iPad and keep a separate copy of the shared file.
+If a page disappears before a stroke reaches the library, look for the **Recovered page** bookmark. Strokes for a notebook in the trash stay in the journal until you restore it. If the iPad runs out of room for the journal, **keep NoteGoose open** and free up space. Saving resumes automatically.
+
+Incompatible page geometry, differences in recordings during a page-list merge, or diverging older files without shared page history can prevent a safe merge. NoteGoose preserves both versions. If the copies differ after delivery, back up the library on each iPad and keep a separate copy of the shared file.
 
 ## Sharing and backups
 
@@ -107,7 +109,7 @@ Keep the original PDF if it contains interactive forms, digital signatures, or l
 
 **Back up your library.** In the document browser, choose **Settings → Backup and Data Management → Back Up Current Library**. Save the `.ngbackup` file outside the NoteGoose app folder. Restoring it creates a separate library and leaves your working files in place.
 
-A backup captures the content and history saved in the current library on this iPad, including external notebooks opened in that library. It does not scan every folder in Files. Before backing up, open any notebooks you edited elsewhere and wait until the changes are visible here. Keep independent copies of important originals.
+A backup captures the content and history saved in the current library on this iPad, including external notebooks opened in that library. It does not scan every folder in Files. Before backing up, open any notebooks you edited elsewhere and wait until the changes are visible here. If a storage warning appears, keep NoteGoose open and free up space. Wait for the warning to clear before backing up. The backup excludes strokes still waiting in the local journal. Keep independent copies of important originals.
 
 ## License
 

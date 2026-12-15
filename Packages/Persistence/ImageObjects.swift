@@ -3,36 +3,6 @@ import Foundation
 import ImageEngine
 
 extension NotebookStore {
-    public func importImage(_ file: URL,folder: UUID? = nil,delivery:Delivery? = nil) throws -> Notebook {
-        try Task.checkCancellation()
-        let source = try ImageSource.fromProvider(file)
-        try Task.checkCancellation()
-        let width = Double(source.resource.pixelWidth), height = Double(source.resource.pixelHeight)
-        let scale = min(1,842/max(width,height))
-        let frame = PageBox(width:width*scale,height:height*scale)
-        let page = NotePage(mapping:try PageMapping(crop:frame),sourceIndex:nil)
-        let object = PageImage(resource:source.resource,frame:frame)
-        let note = Notebook(title:delivery?.title ?? file.deletingPathExtension().lastPathComponent,sourceHash:nil,pages:[page])
-        return try db.transaction {
-            if let prior = try delivered(delivery) { return prior }
-            if let delivery,delivery.hash != source.resource.hash { throw NoteError.invalid("分享图片原件校验失败") }
-            try insert(note,folder:folder)
-            let target = imageURL(source.resource.hash)
-            let existing = FileManager.default.fileExists(atPath:target.path)
-            do {
-                try retainImage(source)
-                try Task.checkCancellation()
-                try insertImage(object,on:page.id)
-                try setLayerSlots([LayerRef(.image,object.id)],on:page.id)
-                try recordDelivery(delivery,for:note)
-                try Task.checkCancellation()
-            } catch {
-                if !existing && FileManager.default.fileExists(atPath:target.path) { try FileManager.default.removeItem(at:target) }
-                throw error
-            }
-            return note
-        }
-    }
     public nonisolated func imageURL(_ hash: String) -> URL { root.appendingPathComponent("images").appendingPathComponent(hash) }
     public nonisolated func imageURLs(_ objects: [PageImage]) -> [String:URL] {
         var urls = [String:URL]()
@@ -66,6 +36,11 @@ extension NotebookStore {
         guard try Self.hash(imageURL(object.resource.hash))==object.resource.hash else {
             throw NoteError.invalid("恢复图片需要哈希相同的原件")
         }
+        try insertVerifiedImage(object, on: page)
+    }
+
+    // Only use after checking the immutable bytes or installing a verified import.
+    func insertVerifiedImage(_ object: PageImage, on page: UUID) throws {
         try db.run("INSERT INTO page_images(id,page,hash,payload) VALUES(?,?,?,?)",
                    [.text(object.id.uuidString),.text(page.uuidString),.text(object.resource.hash),.blob(try encoder.encode(object))])
     }

@@ -507,15 +507,27 @@ extension NotebookStore {
     /// Never read the database's pre-merge content for an incoming replacement.
     func projectedStructureArchive(note: Notebook, revision: Int, state: SyncDocumentState,
                                    pages: [CommittedPage], audio: [DocumentAudio], cues: [AudioCue],
-                                   reusing base: PageStructureArchive? = nil) throws -> PageStructureArchive {
+                                   reusing base: PageStructureArchive? = nil,
+                                   allowLegacyLocalOrder: Bool = false) throws -> PageStructureArchive {
         let clock = StructureClock(state.clock.values)
         var entries = [UUID: StructurePageEntry]()
         for entry in base?.pages ?? [] { entries[entry.id] = entry }
         let clips = Dictionary(uniqueKeysWithValues: audio.map { ($0.id, $0.resource.hash) })
         let pageCues = Dictionary(grouping: cues, by: \.page)
-        for content in pages {
+        for (index, content) in pages.enumerated() {
             let page = content.page
-            guard let order = state.pages[page.id.uuidString]?.order.display else { throw NativePackage.invalid }
+            let order: String
+            if let key = state.pages[page.id.uuidString]?.order.display {
+                order = key.canonical
+            } else {
+                // Older page transfers could omit a new page's order on the
+                // receiving notebook. Only a complete local snapshot can
+                // supply the same positional fallback as projectStructureRows.
+                guard allowLegacyLocalOrder, pages.count == note.pages.count, note.pages[index] == page else {
+                    throw NativePackage.invalid
+                }
+                order = structureOrderString(index)
+            }
             var resources = Set(content.images.map { StructureResource(kind: "image", hash: $0.resource.hash) })
             if let hash = page.assetHash ?? note.hash(for: page) {
                 resources.insert(StructureResource(kind: "pdf", hash: hash))
@@ -524,7 +536,7 @@ extension NotebookStore {
                 guard let hash = clips[cue.time.clip] else { throw NativePackage.invalid }
                 resources.insert(StructureResource(kind: "audio", hash: hash))
             }
-            entries[page.id] = StructurePageEntry(id: page.id, page: page, order: order.canonical,
+            entries[page.id] = StructurePageEntry(id: page.id, page: page, order: order,
                 contentHash: try structureContentHash(content),
                 resources: resources.sorted { $0.kind == $1.kind ? $0.hash < $1.hash : $0.kind < $1.kind },
                 clock: clock)
@@ -585,7 +597,7 @@ extension NotebookStore {
 
     /// Advance the document clock and record the page's content stamp in the
     /// same SQLite transaction as the edit.
-    func bumpStructure(document: UUID, page: UUID? = nil) throws {
+    func bumpStructure(document: UUID, page: UUID? = nil, advances: Int = 1) throws {
         try ensureStructureRows(document: document, pages: page.map { [$0] } ?? [])
         guard let row = try db.query("SELECT replica,clock FROM doc_sync WHERE doc=?",
                                      [.text(document.uuidString)],
@@ -594,7 +606,8 @@ extension NotebookStore {
             throw NoteError.invalid("页面同步记录缺失")
         }
         var clock = row.1.isEmpty ? StructureClock() : try decoder.decode(StructureClock.self, from: row.1)
-        clock.bump(row.0)
+        guard advances > 0, clock[row.0] <= Int.max - advances else { throw NativePackage.invalid }
+        clock[row.0] += advances
         try db.run("UPDATE doc_sync SET clock=? WHERE doc=?",
                    [.blob(try encoder.encode(clock)), .text(document.uuidString)])
         if let page {
