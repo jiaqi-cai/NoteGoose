@@ -12,7 +12,7 @@ public struct NotebookVersion: Identifiable, Sendable {
     public let pageCount:Int
 }
 
-private struct VersionHeader:Codable {
+private struct VersionHeader:Codable, Equatable {
     let document:Notebook
     let revision:Int
     let audio:[DocumentAudio]
@@ -100,6 +100,25 @@ extension NotebookStore {
         let hash = Self.digest(bytes)
         try db.run("INSERT OR IGNORE INTO version_payloads(hash,content) VALUES(?,?)",[.text(hash),.blob(bytes)])
         return hash
+    }
+
+    /// Keep the entire displaced branch, including images and audio. The merge
+    /// transaction owns the history rows. A replay must not duplicate them.
+    func recordMergeVersion(_ branch: DocumentSnapshot) throws {
+        let name = String(localized: "同步前的笔迹")
+        let pages = try branch.pages.map { try retainVersionPage(encoder.encode($0)) }
+        let header = VersionHeader(document: branch.document, revision: branch.revision, audio: branch.audio,
+                                   cues: branch.cues, tags: branch.tags, pages: pages)
+        let existing = try db.query("""
+            SELECT metadata FROM notebook_versions WHERE doc=? AND label=? AND revision=? AND pageCount=?
+            """, [.text(branch.document.id.uuidString), .text(name), .int(Int64(branch.revision)), .int(Int64(pages.count))]) {
+                try decoder.decode(VersionHeader.self, from: Database.data($0)) == header
+            }
+        guard !existing.contains(true) else { return }
+        let images = Set(branch.pages.flatMap { $0.images.map(\.resource.hash) })
+        _ = try recordVersion(branch.document, revision: branch.revision, audio: branch.audio, cues: branch.cues,
+                              tags: branch.tags, pageHashes: pages, name: name,
+                              assets: Self.versionAssets(branch.document, images: images, audio: branch.audio))
     }
 
     /// The caller owns the transaction publishing the version, ordered page hashes and resource references.

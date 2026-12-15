@@ -25,7 +25,14 @@ public struct InkAppendReport: Sendable, Equatable {
 }
 
 public actor NotebookStore {
+    public enum StructureFault: String, Sendable {
+        case afterCommitBeforePublish
+        case afterPublishBeforeBind
+        case afterBindBeforeClear
+    }
     public nonisolated let root: URL
+    public var structureFault: StructureFault?
+    public func setStructureFault(_ fault: StructureFault?) { structureFault = fault }
     private var reader: Database?
     var workingPathHints = [String:UUID]()
     var inkPageCache: (document:UUID, page:NotePage, dataVersion:Int64)?
@@ -67,10 +74,10 @@ public actor NotebookStore {
         try db.run("PRAGMA synchronous=FULL")
         try db.transaction {
             let version = try db.query("PRAGMA user_version") { sqlite3_column_int($0, 0) }.first
-            if let version, (1...31).contains(version) {
+            if let version, (1...32).contains(version) {
                 // A separate WAL reader sees the last committed snapshot while this writer excludes concurrent changes.
                 let source = try Database(root.appendingPathComponent("notes.sqlite"))
-                let backup = root.appendingPathComponent("before-v32-from-v" + String(version) + ".sqlite")
+                let backup = root.appendingPathComponent("before-v33-from-v" + String(version) + ".sqlite")
                 do { try migrationBackup(source,backup) }
                 catch {
                     let failure = error as NSError
@@ -296,7 +303,11 @@ public actor NotebookStore {
             case 31:
                 try db.run("CREATE TABLE IF NOT EXISTS shared_deliveries(id TEXT PRIMARY KEY, hash TEXT NOT NULL, doc TEXT NOT NULL REFERENCES docs(id))")
                 try db.run("PRAGMA user_version=32")
-            case 32: break
+                fallthrough
+            case 32:
+                try Self.installStructureSchema(db)
+                try db.run("PRAGMA user_version=33")
+            case 33: break
             default: throw NoteError.invalid("此数据库版本需要更新的 NoteGoose")
             }
             let retained = Dictionary(grouping:try Self.vaultResources(in:db),by:{ $0.0 }).mapValues { Set($0.map(\.1)) }
@@ -440,6 +451,7 @@ public actor NotebookStore {
         for page in note.pages {
             try db.run("INSERT INTO pages VALUES(?,?)", [.text(page.id.uuidString), .text(note.id.uuidString)])
         }
+        try ensureStructureRows(document: note.id, pages: note.pages.map(\.id))
     }
     // Open local reading preferences independently so a damaged/future sidecar
     // cannot prevent opening, exporting, or recovering the document database.
@@ -646,6 +658,7 @@ public actor NotebookStore {
             SELECT ?,id,revision,'addStroke',?,'removeStroke' FROM docs WHERE id=(SELECT doc FROM pages WHERE id=?)
             """, [id, id, pageID])
         try linkOperation(stroke.id,on:page,stroke:stroke.id,time:time)
+        try bumpStructure(page: page)
     }
     public func strokes(on page: UUID) throws -> [Stroke] {
         try db.query("SELECT payload FROM ordered_ink WHERE page=? ORDER BY paintOrder,branchOrder", [.text(page.uuidString)]) {

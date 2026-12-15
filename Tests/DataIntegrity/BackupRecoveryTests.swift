@@ -47,7 +47,7 @@ final class BackupRecoveryTests: XCTestCase {
             try db.run("UPDATE docs SET metadata=x'00'")
             try db.run("PRAGMA user_version=4")
         }
-        let before = root.appendingPathComponent("before-v32-from-v4.sqlite")
+        let before = root.appendingPathComponent("before-v33-from-v4.sqlite")
         for _ in 0..<2 {
             XCTAssertThrowsError(try NotebookStore(root:root))
             XCTAssertEqual(try version(file),4)
@@ -56,7 +56,7 @@ final class BackupRecoveryTests: XCTestCase {
         }
         try db.run("UPDATE docs SET metadata=?",[.blob(original)])
         let upgraded = try NotebookStore(root:root)
-        XCTAssertEqual(try version(file),32)
+        XCTAssertEqual(try version(file),33)
         let catalog = try await upgraded.catalog()
         XCTAssertEqual(catalog.entries.map(\.id),[book.id])
         let reopened = try await NotebookStore(root:root).snapshot(book.id)

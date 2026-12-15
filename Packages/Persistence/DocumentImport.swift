@@ -540,7 +540,8 @@ private final class ImportContext: @unchecked Sendable {
                     return
                 }
                 let index = NotebookFilePackage.index
-                let hashes = Set(state.manifest.entries.map(\.sha256))
+                var hashes = Set(state.manifest.entries.map(\.sha256))
+                if let structure = state.manifest.pageStructure { hashes.insert(structure.sha256) }
                 guard let objects = try? NotebookFilePackage.objects(folder),
                       (try? Set(fm.contentsOfDirectory(atPath:folder.path))) == [index,"Objects"],
                       (try? Set(fm.contentsOfDirectory(atPath:objects.path))) == hashes else { return }
@@ -548,6 +549,11 @@ private final class ImportContext: @unchecked Sendable {
                     let object = objects.appendingPathComponent(entry.sha256)
                     guard (try? NotebookFilePackage.size(object)) == entry.size,
                           (try? NotebookStore.hash(object)) == entry.sha256 else { return }
+                }
+                if let structure = state.manifest.pageStructure {
+                    let object = objects.appendingPathComponent(structure.sha256)
+                    guard (try? NotebookFilePackage.size(object)) == structure.size,
+                          (try? NotebookStore.hash(object)) == structure.sha256 else { return }
                 }
                 // Never recursively delete a visible directory. Ignore new, unowned entries.
                 guard (try? Self(folder)) == self, (try? NotebookFilePackage.verifiedDigest(folder)) == state.digest else { return }

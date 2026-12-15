@@ -1,0 +1,540 @@
+// SPDX-License-Identifier: MPL-2.0
+import CoreGraphics
+import DocumentCore
+import ImageEngine
+import InkEngine
+import NativeDocumentIO
+import NativeDocumentReader
+@testable import Persistence
+import XCTest
+
+final class PageStructureRealMergeTests: XCTestCase {
+    private let fm = FileManager.default
+
+    private func mark(_ x: Double) throws -> Stroke {
+        try NativePenModel().stroke([Sample(Point(x, 30), 0), Sample(Point(x + 20, 45), 0.12)], brush: Brush())
+    }
+
+    private func copyFile(_ source: URL, _ destination: URL) throws {
+        try? fm.removeItem(at: destination)
+        try fm.copyItem(at: source, to: destination)
+    }
+
+    private func setup() async throws -> (URL, NotebookStore, NotebookStore, Notebook, URL, URL) {
+        let root = try NativePackage.directory()
+        let part = "com~apple~CloudDocs"
+        let folder = root.appendingPathComponent("One/" + part)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let one = try NotebookStore.blankWorkingFile(in: folder)
+        let a = try NotebookStore(root: root.appendingPathComponent("A"))
+        let doc = try await a.openWorkingFile(one, external: true) { _ in [] }
+        try await a.saveWorkingFile(doc.id)
+        let twoFolder = root.appendingPathComponent("Two/" + part)
+        try fm.createDirectory(at: twoFolder, withIntermediateDirectories: true)
+        let two = twoFolder.appendingPathComponent(one.lastPathComponent)
+        try copyFile(one, two)
+        let b = try NotebookStore(root: root.appendingPathComponent("B"))
+        _ = try await b.openWorkingFile(two, external: true) { _ in [] }
+        return (root, a, b, doc, one, two)
+    }
+
+    private func conflicted() async throws -> (root: URL, a: NotebookStore, b: NotebookStore,
+                                               doc: Notebook, one: URL, two: URL, x: UUID, y: UUID) {
+        let (root, a, b, doc, one, two) = try await setup()
+        let base = doc.pages[0].id
+        let aDoc = try await a.edit(doc, .insert(relativeTo: base, side: .after, template: .blank)).notebook
+        let x = aDoc.pages[1].id
+        try await a.saveWorkingFile(doc.id)
+        let bDoc = try await b.edit(doc, .insert(relativeTo: base, side: .after, template: .blank)).notebook
+        let y = bDoc.pages[1].id
+        try await b.saveWorkingFile(doc.id)
+        try copyFile(two, one)
+        return (root, a, b, doc, one, two, x, y)
+    }
+
+    func testBothSidesAddPagesWithInkAndImageThroughNormalSave() async throws {
+        let (root, a, b, doc, one, two) = try await setup()
+        defer { try? self.fm.removeItem(at: root) }
+        let base = doc.pages[0].id
+        let source = try imageFixture(root)
+        let strokeA = try mark(20), strokeB = try mark(70)
+
+        let aNotebook = try await a.edit(doc, .insert(relativeTo: base, side: .after, template: .blank)).notebook
+        let x = aNotebook.pages[1].id
+        try await a.append(strokeA, to: x)
+        let pictureA = try PageImage.placed(source.resource, at: Point(30, 30), on: aNotebook.pages[1].mapping)
+        _ = try await a.edit(aNotebook, .insertImage(page: x, object: pictureA), image: source)
+        try await a.saveWorkingFile(doc.id)
+
+        let bNotebook = try await b.edit(doc, .insert(relativeTo: base, side: .after, template: .blank)).notebook
+        let y = bNotebook.pages[1].id
+        try await b.append(strokeB, to: y)
+        let pictureB = try PageImage.placed(source.resource, at: Point(40, 40), on: bNotebook.pages[1].mapping)
+        _ = try await b.edit(bNotebook, .insertImage(page: y, object: pictureB), image: source)
+        try await b.saveWorkingFile(doc.id)
+
+        try copyFile(two, one)
+        _ = try await a.refreshExternalInk(doc.id)
+        let merged = try await a.snapshot(doc.id)
+        XCTAssertEqual(Set(merged.pages.map(\.page.id)), [base, x, y])
+        let xStrokes = try await a.strokes(on: x)
+        let yStrokes = try await a.strokes(on: y)
+        XCTAssertEqual(xStrokes, [strokeA])
+        XCTAssertEqual(yStrokes, [strokeB])
+        let xContent = try await a.pageContent(on: x)
+        let yContent = try await a.pageContent(on: y)
+        XCTAssertEqual(xContent.images.map(\.id), [pictureA.id])
+        XCTAssertEqual(yContent.images.map(\.id), [pictureB.id])
+
+        let published = try NotebookFilePackage.read(one)
+        XCTAssertEqual(published.manifest.version, 16)
+        XCTAssertEqual(Set(published.manifest.document.pages.map(\.id)), [base, x, y])
+        try NotebookFilePackage.verifyObjects(published, in: one)
+        let cold = try NotebookStore(root: root.appendingPathComponent("Cold"))
+        let reopened = try await cold.openWorkingFile(one, external: true) { _ in [] }
+        let coldSnapshot = try await cold.snapshot(reopened.id)
+        XCTAssertEqual(coldSnapshot.pages, merged.pages)
+
+        // Replaying the same package must not add candidates or pages.
+        let stateBefore = try await a.mergeState(for: doc.id)
+        let clockBefore = try await a.structureClock(for: doc.id)
+        try copyFile(two, one)
+        _ = try await a.refreshExternalInk(doc.id)
+        let stateAfter = try await a.mergeState(for: doc.id)
+        let clockAfter = try await a.structureClock(for: doc.id)
+        XCTAssertEqual(stateAfter, stateBefore)
+        XCTAssertEqual(clockAfter, clockBefore)
+        let finalSnapshot = try await a.snapshot(doc.id)
+        XCTAssertEqual(finalSnapshot.pages, merged.pages)
+    }
+
+    func testDeleteVersusConcurrentStrokeThenExplicitDeleteAndOldReplay() async throws {
+        let (root, a, b, baseDoc, one, two) = try await setup()
+        defer { try? self.fm.removeItem(at: root) }
+        let base = baseDoc.pages[0].id
+        let withSecond = try await a.edit(baseDoc, .insert(relativeTo: base, side: .after, template: .blank)).notebook
+        let second = withSecond.pages[1].id
+        try await a.saveWorkingFile(baseDoc.id)
+        try copyFile(one, two)
+        _ = try await b.refreshExternalInk(baseDoc.id)
+        let bDoc = try await b.notebook(baseDoc.id)
+        let oldPackage = root.appendingPathComponent("old.notegoose")
+        try copyFile(one, oldPackage)
+
+        _ = try await a.edit(withSecond, .deletePages([second]))
+        try await a.saveWorkingFile(baseDoc.id)
+
+        let strokeB = try mark(90)
+        try await b.append(strokeB, to: second)
+        try await b.saveWorkingFile(bDoc.id)
+
+        try copyFile(two, one)
+        _ = try await a.refreshExternalInk(baseDoc.id)
+        let kept = try await a.snapshot(baseDoc.id)
+        XCTAssertTrue(kept.pages.contains { $0.page.id == second })
+        let secondStrokes = try await a.strokes(on: second)
+        XCTAssertEqual(secondStrokes, [strokeB])
+
+        let afterMerge = try await a.notebook(baseDoc.id)
+        _ = try await a.edit(afterMerge, .deletePages([second]))
+        try await a.saveWorkingFile(baseDoc.id)
+        try copyFile(one, two)
+        _ = try await b.refreshExternalInk(baseDoc.id)
+        let deleted = try await b.snapshot(baseDoc.id)
+        XCTAssertFalse(deleted.pages.contains { $0.page.id == second })
+
+        _ = try? await a.mergeCloudVersion(oldPackage, into: baseDoc.id)
+        let replayed = try await a.snapshot(baseDoc.id)
+        XCTAssertFalse(replayed.pages.contains { $0.page.id == second },
+                       "a stale package must not resurrect the deliberately deleted page")
+    }
+
+    func testMoveOnOneSideAndStrokeOnOtherKeepBoth() async throws {
+        let (root, a, b, baseDoc, one, two) = try await setup()
+        defer { try? self.fm.removeItem(at: root) }
+        let base = baseDoc.pages[0].id
+        let withSecond = try await a.edit(baseDoc, .insert(relativeTo: base, side: .after, template: .blank)).notebook
+        let second = withSecond.pages[1].id
+        let withThird = try await a.edit(withSecond, .insert(relativeTo: second, side: .after, template: .blank)).notebook
+        let third = withThird.pages[2].id
+        try await a.saveWorkingFile(baseDoc.id)
+        try copyFile(one, two)
+        _ = try await b.refreshExternalInk(baseDoc.id)
+        let bDoc = try await b.notebook(baseDoc.id)
+
+        let beforeMove = try await a.mergeState(for: baseDoc.id)
+        let baseOrder = try XCTUnwrap(beforeMove.pages[base.uuidString]?.order.display)
+        _ = try await a.edit(withThird, .movePages([third], to: 0))
+        try await a.saveWorkingFile(baseDoc.id)
+
+        let strokeB = try mark(50)
+        try await b.append(strokeB, to: base)
+        try await b.saveWorkingFile(bDoc.id)
+
+        try copyFile(two, one)
+        _ = try await a.refreshExternalInk(baseDoc.id)
+        let merged = try await a.snapshot(baseDoc.id)
+        XCTAssertEqual(merged.pages.map(\.page.id), [third, base, second])
+        let baseStrokes = try await a.strokes(on: base)
+        XCTAssertEqual(baseStrokes, [strokeB])
+        let afterMove = try await a.mergeState(for: baseDoc.id)
+        XCTAssertEqual(afterMove.pages[base.uuidString]?.order.display, baseOrder,
+                       "receiving the other side's stroke must not advance the unmoved base page order")
+    }
+
+    func testVisiblePagesSameButTombstoneHistorySyncsAndOldPackageDoesNotResurrect() async throws {
+        let (root, a, b, baseDoc, one, two) = try await setup()
+        defer { try? self.fm.removeItem(at: root) }
+        let base = baseDoc.pages[0].id
+        let withQ = try await a.edit(baseDoc, .insert(relativeTo: base, side: .after, template: .blank)).notebook
+        let q = withQ.pages[1].id
+        try await a.saveWorkingFile(baseDoc.id)
+        try copyFile(one, two)
+        _ = try await b.refreshExternalInk(baseDoc.id)
+        let oldPackage = root.appendingPathComponent("withQ.notegoose")
+        try copyFile(one, oldPackage)
+
+        _ = try await a.edit(withQ, .deletePages([q]))
+        try await a.saveWorkingFile(baseDoc.id)
+        let aSnapshot = try await a.snapshot(baseDoc.id)
+        XCTAssertEqual(aSnapshot.pages.map(\.page.id), [base])
+
+        try copyFile(one, two)
+        _ = try await b.refreshExternalInk(baseDoc.id)
+        let bSnapshot = try await b.snapshot(baseDoc.id)
+        XCTAssertEqual(bSnapshot.pages.map(\.page.id), [base])
+
+        let cold = try NotebookStore(root: root.appendingPathComponent("B"))
+        let coldState = try await cold.mergeState(for: baseDoc.id)
+        XCTAssertTrue(coldState.pages[q.uuidString]?.hasDeleteHistory == true,
+                      "the deletion history must survive even though visible pages match")
+        _ = try? await cold.mergeCloudVersion(oldPackage, into: baseDoc.id)
+        let replayed = try await cold.snapshot(baseDoc.id)
+        XCTAssertEqual(replayed.pages.map(\.page.id), [base],
+                       "replaying the old package must not resurrect Q")
+    }
+
+    func testUnseenPageDeletedBeforeFirstSyncLeavesVisiblePagesSameButSyncsHistory() async throws {
+        let (root, a, b, baseDoc, one, two) = try await setup()
+        defer { try? self.fm.removeItem(at: root) }
+        let base = baseDoc.pages[0].id
+        let withQ = try await a.edit(baseDoc, .insert(relativeTo: base, side: .after, template: .blank)).notebook
+        let q = withQ.pages[1].id
+        try await a.saveWorkingFile(baseDoc.id)
+        let oldPackage = root.appendingPathComponent("withQ.notegoose")
+        try copyFile(one, oldPackage)
+        _ = try await a.edit(withQ, .deletePages([q]))
+        try await a.saveWorkingFile(baseDoc.id)
+
+        let aBefore = try await a.snapshot(baseDoc.id)
+        let bBefore = try await b.snapshot(baseDoc.id)
+        XCTAssertEqual(aBefore.pages.map(\.page.id), [base])
+        XCTAssertEqual(bBefore.pages.map(\.page.id), [base])
+        let aStateBefore = try await a.mergeState(for: baseDoc.id)
+        let bStateBefore = try await b.mergeState(for: baseDoc.id)
+        XCTAssertTrue(aStateBefore.pages[q.uuidString]?.hasDeleteHistory == true)
+        XCTAssertNil(bStateBefore.pages[q.uuidString],
+                     "B must never have received Q before the deletion history is synced")
+
+        try copyFile(one, two)
+        _ = try await b.refreshExternalInk(baseDoc.id)
+        let bSnapshot = try await b.snapshot(baseDoc.id)
+        XCTAssertEqual(bSnapshot.pages.map(\.page.id), [base])
+        let cold = try NotebookStore(root: root.appendingPathComponent("B"))
+        let coldState = try await cold.mergeState(for: baseDoc.id)
+        XCTAssertTrue(coldState.pages[q.uuidString]?.hasDeleteHistory == true)
+        _ = try? await cold.mergeCloudVersion(oldPackage, into: baseDoc.id)
+        let replayed = try await cold.snapshot(baseDoc.id)
+        XCTAssertEqual(replayed.pages.map(\.page.id), [base])
+    }
+
+    func testConcurrentRecolorDuringInsertionKeepsTheDisplacedBranch() async throws {
+        let (root, a, b, doc, one, two) = try await setup()
+        defer { try? fm.removeItem(at: root) }
+        let page = doc.pages[0].id
+        let ink = try mark(20)
+        try await a.append(ink, to: page)
+        try await a.saveWorkingFile(doc.id)
+        try copyFile(one, two)
+        _ = try await b.refreshExternalInk(doc.id)
+        _ = try await a.edit(doc, .recolorInk(page: page, ids: [ink.id], color: .red))
+        _ = try await a.edit(doc, .insert(relativeTo: page, side: .after, template: .grid))
+        try await a.saveWorkingFile(doc.id)
+        _ = try await b.edit(doc, .recolorInk(page: page, ids: [ink.id], color: .blue))
+        try await b.saveWorkingFile(doc.id)
+        let left = try await a.snapshot(doc.id), right = try await b.snapshot(doc.id)
+        try copyFile(two, one)
+        _ = try await a.refreshExternalInk(doc.id)
+        let cold = try NotebookStore(root: a.root)
+        let current = try await cold.snapshot(doc.id)
+        XCTAssertEqual(current.pages.count, 2)
+        let loser = current.pages[0].strokes == left.pages[0].strokes ? right : left
+        XCTAssertNotEqual(current.pages[0].strokes, loser.pages[0].strokes)
+        let versions = try await cold.versions(of: doc.id)
+        var recovered = [DocumentSnapshot]()
+        for version in versions {
+            recovered.append(try await cold.versionSnapshot(version.id, of: doc.id))
+        }
+        XCTAssertTrue(recovered.contains { $0.document == loser.document && $0.pages == loser.pages })
+    }
+
+    func testInlineV33PendingSurvivesUpgradeWithoutItsOriginalStage() async throws {
+        let c = try await conflicted()
+        defer { try? fm.removeItem(at: c.root) }
+        await c.a.setStructureFault(.afterCommitBeforePublish)
+        do { try await c.a.saveWorkingFile(c.doc.id); XCTFail("Expected interruption") } catch is NoteError {}
+        let pending = try await c.a.loadPending(for: c.doc.id)
+        var old = try XCTUnwrap(pending)
+        let generation = try XCTUnwrap(old.stage)
+        let stage = c.a.root.appendingPathComponent("PendingPublications/" + generation.uuidString)
+        let target = try NotebookFilePackage.read(stage)
+        let snapshot = try await c.a.snapshot(c.doc.id)
+        let structure = try XCTUnwrap(NotebookFilePackage.readPageStructure(target.manifest, in: stage))
+        let clocks = try NotebookFilePackage.readClocks(target.manifest, in: stage) ?? [:]
+        old.stage = nil
+        old.snapshot = PendingSnapshot(document: snapshot.document, revision: snapshot.revision,
+            pages: snapshot.pages, audio: snapshot.audio, cues: snapshot.cues, tags: snapshot.tags,
+            structureData: structure, inkClockPages: clocks, readingPosition: target.manifest.readingPosition)
+        old.inkClock = try await c.a.bindingClock(for: target.manifest, in: stage)
+        try await c.a.savePending(old, for: c.doc.id)
+        try fm.removeItem(at: stage)
+        let cold = try NotebookStore(root: c.a.root)
+        try await cold.saveWorkingFile(c.doc.id)
+        XCTAssertEqual(try NotebookFilePackage.verifiedDigest(c.one), old.targetDigest)
+        let remaining = try await cold.loadPending(for: c.doc.id)
+        XCTAssertNil(remaining)
+        let reopened = try await cold.snapshot(c.doc.id)
+        XCTAssertEqual(reopened.pages, snapshot.pages)
+    }
+
+    func testPeerOnlyInsertionDoesNotRemoveAnotherNotebooksProjection() async throws {
+        let (root, a, b, blank, file, peer) = try await setup()
+        defer { try? fm.removeItem(at: root) }
+        try await a.append(mark(20), to: blank.pages[0].id)
+        try await a.saveWorkingFile(blank.id)
+        try copyFile(file, peer)
+        _ = try await b.refreshExternalInk(blank.id)
+        let other = try await a.createBlank(title: "Unrelated")
+        try await a.append(mark(60), to: other.pages[0].id)
+        let database = try Database(a.root.appendingPathComponent("notes.sqlite"), readOnly: true)
+        func projection() throws -> [Data] {
+            try database.query("SELECT content FROM page_sync WHERE page=?", [.text(other.pages[0].id.uuidString)]) {
+                Database.data($0)
+            }
+        }
+        let before = try projection()
+        XCTAssertEqual(before.count, 1)
+        let branch = try await b.edit(blank, .insert(relativeTo: blank.pages[0].id, side: .after, template: .grid)).notebook
+        let addition = try mark(110)
+        try await b.append(addition, to: branch.pages[1].id)
+        try await b.saveWorkingFile(blank.id)
+        let peerDigest = try NotebookFilePackage.verifiedDigest(peer)
+        _ = try await a.mergeCloudVersion(peer, into: blank.id)
+        let snapshot = try await a.snapshot(blank.id)
+        XCTAssertEqual(snapshot.document.pages, branch.pages)
+        XCTAssertEqual(snapshot.pages.last?.strokes, [addition])
+        XCTAssertEqual(try projection(), before)
+        XCTAssertEqual(try NotebookFilePackage.verifiedDigest(peer), peerDigest)
+        try NotebookFilePackage.verifyPublication(NotebookFilePackage.read(file), in: file)
+    }
+
+    func testFaultAfterSQLiteCommitBeforePublishPublishesSameTargetOnReopen() async throws {
+        let c = try await conflicted()
+        defer { try? self.fm.removeItem(at: c.root) }
+        await c.a.setStructureFault(.afterCommitBeforePublish)
+        do {
+            _ = try await c.a.refreshExternalInk(c.doc.id)
+            XCTFail("expected simulated interruption")
+        } catch {}
+        let cold = try NotebookStore(root: c.root.appendingPathComponent("A"))
+        let committedSnapshot = try await cold.snapshot(c.doc.id)
+        XCTAssertEqual(Set(committedSnapshot.pages.map(\.page.id)), Set([c.doc.pages[0].id, c.x, c.y]))
+        let committedState = try await cold.mergeState(for: c.doc.id)
+        let committedClock = try await cold.structureClock(for: c.doc.id)
+        let pending = try await cold.loadPending(for: c.doc.id)
+        XCTAssertNotNil(pending)
+        XCTAssertEqual(pending?.targetRevision, committedSnapshot.revision)
+
+        try await cold.saveWorkingFile(c.doc.id)
+        let recoveredSnapshot = try await cold.snapshot(c.doc.id)
+        XCTAssertEqual(Set(recoveredSnapshot.pages.map(\.page.id)), Set(committedSnapshot.pages.map(\.page.id)))
+        XCTAssertEqual(recoveredSnapshot.revision, committedSnapshot.revision)
+        let recoveredState = try await cold.mergeState(for: c.doc.id)
+        let recoveredClock = try await cold.structureClock(for: c.doc.id)
+        let pendingAfter = try await cold.loadPending(for: c.doc.id)
+        XCTAssertEqual(recoveredState, committedState)
+        XCTAssertEqual(recoveredClock, committedClock)
+        XCTAssertNil(pendingAfter)
+        let published = try NotebookFilePackage.read(c.one)
+        XCTAssertEqual(published.manifest.document.pages.map(\.id).sorted { $0.uuidString < $1.uuidString },
+                       committedSnapshot.pages.map(\.page.id).sorted { $0.uuidString < $1.uuidString })
+        try NotebookFilePackage.verifyObjects(published, in: c.one)
+    }
+
+    func testFaultAfterPublishBeforeBindBindsWithoutRewriting() async throws {
+        let c = try await conflicted()
+        defer { try? self.fm.removeItem(at: c.root) }
+        await c.a.setStructureFault(.afterPublishBeforeBind)
+        do {
+            _ = try await c.a.refreshExternalInk(c.doc.id)
+            XCTFail("expected simulated interruption")
+        } catch {}
+        let manifestPath = c.one.appendingPathComponent("Manifest.ng")
+        let inodeBefore = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: manifestPath.path)[.systemFileNumber] as? NSNumber)
+        let digestBefore = try NotebookFilePackage.verifiedDigest(c.one)
+        let cold = try NotebookStore(root: c.root.appendingPathComponent("A"))
+        let pendingBefore = try await cold.loadPending(for: c.doc.id)
+        XCTAssertNotNil(pendingBefore)
+        try await cold.saveWorkingFile(c.doc.id)
+        let inodeAfter = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: manifestPath.path)[.systemFileNumber] as? NSNumber)
+        XCTAssertEqual(inodeBefore, inodeAfter, "already published target must not be rewritten")
+        XCTAssertEqual(try NotebookFilePackage.verifiedDigest(c.one), digestBefore)
+        let pendingAfter = try await cold.loadPending(for: c.doc.id)
+        XCTAssertNil(pendingAfter)
+        let snapshot = try await cold.snapshot(c.doc.id)
+        XCTAssertEqual(Set(snapshot.pages.map(\.page.id)), Set([c.doc.pages[0].id, c.x, c.y]))
+    }
+
+    func testFaultAfterBindBeforeClearOnlyClearsMatchingGeneration() async throws {
+        let c = try await conflicted()
+        defer { try? self.fm.removeItem(at: c.root) }
+        await c.a.setStructureFault(.afterBindBeforeClear)
+        do {
+            _ = try await c.a.refreshExternalInk(c.doc.id)
+            XCTFail("expected simulated interruption")
+        } catch {}
+        let cold = try NotebookStore(root: c.root.appendingPathComponent("A"))
+        let pendingValue = try await cold.loadPending(for: c.doc.id)
+        let pending1 = try XCTUnwrap(pendingValue)
+        let snapshotBefore = try await cold.snapshot(c.doc.id)
+        let inodePath = c.one.appendingPathComponent("Manifest.ng")
+        let inodeBefore = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: inodePath.path)[.systemFileNumber] as? NSNumber)
+
+        try await cold.saveWorkingFile(c.doc.id)
+        let pendingAfterFirst = try await cold.loadPending(for: c.doc.id)
+        XCTAssertNil(pendingAfterFirst)
+        let inodeAfterFirst = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: inodePath.path)[.systemFileNumber] as? NSNumber)
+        XCTAssertEqual(inodeAfterFirst, inodeBefore)
+        let snapshotAfterFirst = try await cold.snapshot(c.doc.id)
+        XCTAssertEqual(snapshotAfterFirst.revision, snapshotBefore.revision)
+
+        // New structural edit produces generation 2 while generation 1 is still
+        // pending; an old confirmation must not clear generation 2.
+        let current = try await cold.notebook(c.doc.id)
+        let base = c.doc.pages[0].id
+        let newer = try await cold.edit(current, .insert(relativeTo: base, side: .after, template: .blank)).notebook
+        let z = newer.pages[1].id
+        await cold.setStructureFault(.afterCommitBeforePublish)
+        do {
+            try await cold.saveWorkingFile(c.doc.id)
+            XCTFail("expected simulated interruption for generation 2")
+        } catch {}
+        let pending2Value = try await cold.loadPending(for: c.doc.id)
+        let pending2 = try XCTUnwrap(pending2Value)
+        XCTAssertNotEqual(pending1.targetDigest, pending2.targetDigest)
+        let oldCleared = try await cold.clearPending(for: c.doc.id, expectedDigest: pending1.targetDigest)
+        XCTAssertFalse(oldCleared)
+        let pendingAfterOld = try await cold.loadPending(for: c.doc.id)
+        XCTAssertEqual(pendingAfterOld?.targetDigest, pending2.targetDigest)
+
+        try await cold.saveWorkingFile(c.doc.id)
+        let pendingAfterRecovery = try await cold.loadPending(for: c.doc.id)
+        XCTAssertNil(pendingAfterRecovery)
+        let final = try await cold.snapshot(c.doc.id)
+        XCTAssertTrue(final.pages.contains { $0.page.id == z })
+    }
+
+    func testIncompatibleGeometryIsExplicitlyBlockedBeforeMutation() async throws {
+        let (root, a, b, doc, one, two) = try await setup()
+        defer { try? self.fm.removeItem(at: root) }
+        let base = doc.pages[0].id
+        let aDoc = try await a.edit(doc, .rotatePage(page: base, clockwise: true)).notebook
+        try await a.saveWorkingFile(doc.id)
+        let b1 = try await b.edit(doc, .rotatePage(page: base, clockwise: true)).notebook
+        _ = try await b.edit(b1, .rotatePage(page: base, clockwise: true))
+        try await b.saveWorkingFile(doc.id)
+        try copyFile(two, one)
+        let digestBefore = try NotebookFilePackage.verifiedDigest(one)
+        do {
+            _ = try await a.refreshExternalInk(doc.id)
+            XCTFail("incompatible geometry must be blocked")
+        } catch is SyncBlockedError {
+            // Expected: local state, source package and pending stay untouched.
+        }
+        let snapshot = try await a.snapshot(doc.id)
+        XCTAssertEqual(snapshot.pages[0].page.mapping, aDoc.pages[0].mapping)
+        XCTAssertEqual(try NotebookFilePackage.verifiedDigest(one), digestBefore)
+        let pending = try await a.loadPending(for: doc.id)
+        XCTAssertNil(pending)
+    }
+
+    func testRemoteChangesDuringPendingWithFailedMergePreservesLocalStateAndPending() async throws {
+        let c = try await conflicted()
+        defer { try? self.fm.removeItem(at: c.root) }
+        await c.a.setStructureFault(.afterCommitBeforePublish)
+        do {
+            _ = try await c.a.refreshExternalInk(c.doc.id)
+            XCTFail("expected simulated interruption")
+        } catch {}
+        let cold = try NotebookStore(root: c.root.appendingPathComponent("A"))
+        let pendingBeforeValue = try await cold.loadPending(for: c.doc.id)
+        let pendingBefore = try XCTUnwrap(pendingBeforeValue)
+        let snapshotBefore = try await cold.snapshot(c.doc.id)
+        let stateBefore = try await cold.mergeState(for: c.doc.id)
+
+        // The remote becomes unreadable while the old target is still pending.
+        try Data("broken".utf8).write(to: c.one.appendingPathComponent("Manifest.ng"), options: .atomic)
+        do {
+            try await cold.saveWorkingFile(c.doc.id)
+            XCTFail("expected merge failure")
+        } catch {}
+
+        let pendingAfter = try await cold.loadPending(for: c.doc.id)
+        XCTAssertEqual(pendingAfter?.targetDigest, pendingBefore.targetDigest,
+                       "a failed replacement merge must not discard the old pending target")
+        let snapshotAfter = try await cold.snapshot(c.doc.id)
+        XCTAssertEqual(snapshotAfter.pages.map(\.page.id), snapshotBefore.pages.map(\.page.id))
+        let stateAfter = try await cold.mergeState(for: c.doc.id)
+        XCTAssertEqual(stateAfter, stateBefore)
+    }
+
+    func testRemoteValidChangeReplacesOldPendingOnlyAfterNewTargetCommits() async throws {
+        let c = try await conflicted()
+        defer { try? self.fm.removeItem(at: c.root) }
+        await c.a.setStructureFault(.afterCommitBeforePublish)
+        do {
+            _ = try await c.a.refreshExternalInk(c.doc.id)
+            XCTFail("expected simulated interruption")
+        } catch {}
+        let cold = try NotebookStore(root: c.root.appendingPathComponent("A"))
+        let pending1Value = try await cold.loadPending(for: c.doc.id)
+        let pending1 = try XCTUnwrap(pending1Value)
+
+        let bDoc = try await c.b.notebook(c.doc.id)
+        let newerB = try await c.b.edit(bDoc, .insert(relativeTo: c.y, side: .after, template: .blank)).notebook
+        let z = newerB.pages[newerB.pages.count - 1].id
+        try await c.b.saveWorkingFile(c.doc.id)
+        try copyFile(c.two, c.one)
+
+        await cold.setStructureFault(.afterCommitBeforePublish)
+        do {
+            try await cold.saveWorkingFile(c.doc.id)
+            XCTFail("expected simulated interruption for replacement target")
+        } catch {}
+        let pending2Value = try await cold.loadPending(for: c.doc.id)
+        let pending2 = try XCTUnwrap(pending2Value)
+        XCTAssertNotEqual(pending1.targetDigest, pending2.targetDigest)
+        let committed = try await cold.snapshot(c.doc.id)
+        XCTAssertEqual(Set(committed.pages.map(\.page.id)), Set([c.doc.pages[0].id, c.x, c.y, z]))
+
+        await cold.setStructureFault(nil)
+        try await cold.saveWorkingFile(c.doc.id)
+        let recovered = try await cold.snapshot(c.doc.id)
+        XCTAssertEqual(Set(recovered.pages.map(\.page.id)), Set([c.doc.pages[0].id, c.x, c.y, z]))
+        let pendingEnd = try await cold.loadPending(for: c.doc.id)
+        XCTAssertNil(pendingEnd)
+        let published = try NotebookFilePackage.read(c.one)
+        XCTAssertEqual(Set(published.manifest.document.pages.map(\.id)), Set([c.doc.pages[0].id, c.x, c.y, z]))
+        try NotebookFilePackage.verifyObjects(published, in: c.one)
+    }
+}

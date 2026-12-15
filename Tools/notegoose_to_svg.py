@@ -179,7 +179,8 @@ def convert(source, destination):
     source_format.directory(source / "pages")
     source_format.destination(source, destination)
     manifest = source_format.plist(source_format.bounded(source / "manifest.plist", source_format.MAX_HEADER), working_manifest=True)
-    fields(manifest, "version document revision entries", "audio tags cues fileWriter readingPosition inkClock pageInkClocks")
+    fields(manifest, "version document revision entries",
+           "audio tags cues fileWriter readingPosition inkClock pageInkClocks pageStructure")
     fields(manifest["document"], "id title pages", "sourceHash contents coverPageID")
     items, _ = source_format.records(manifest)
     pages = manifest["document"]["pages"]

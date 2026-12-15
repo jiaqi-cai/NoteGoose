@@ -6,18 +6,13 @@ import NativeDocumentIO
 import NativeDocumentReader
 
 extension NotebookStore {
-    struct InkReceipt {
-        let publication: NotebookFilePackage.State
-        let changed: Set<UUID>
-    }
-
     /// Called inside a coordinated read (receive only) or write (save). The
     /// remote package must contain every stroke from the published baseline,
     /// in order, with its original geometry. Revision numbers alone cannot
     /// establish this, even when both writers picked the same next revision.
-    func receiveInk(_ id:UUID, baseline:Int, local:Int, remote:NotebookFilePackage.State,
-                    file:URL, publishing:Bool) throws -> InkReceipt? {
-        let manifest = remote.manifest
+    func receiveInk(_ id:UUID, binding:FileLink, local:Int, remote:NotebookFilePackage.State,
+                    file:URL, url:URL, publishing:Bool) throws -> Set<UUID>? {
+        let manifest = remote.manifest, baseline = binding.revision
         guard local >= baseline, manifest.revision >= baseline,
               local == baseline || publishing, manifest.fileWriter != nil else { return nil }
         try NotebookFilePackage.verifyObjects(remote,in:file)
@@ -46,7 +41,7 @@ extension NotebookStore {
         var pending = Set(appendOnly ? operations.map { $0.1 } : [])
         var validation = try DocumentValidation(note,images:[:],requireImageResources:false)
         var additions = [UUID:[Stroke]](), outgoing = [UUID:[Stroke]]()
-        var remoteCount = 0
+        var remoteCount = 0, updates = [CommittedPage]()
         for (entry,page) in zip(entries,note.pages) {
             try Task.checkCancellation()
             let source = objects.appendingPathComponent(entry.sha256)
@@ -89,6 +84,9 @@ extension NotebookStore {
             if !tail.isEmpty {
                 guard manifest.version >= 5 || tail.allSatisfy({ $0.link == nil && (manifest.version >= 2 || $0.rotation == nil) }) else { return nil }
                 outgoing[page.id] = tail
+                updates.append(CommittedPage(page: page, strokes: Array(original) + received + tail,
+                    textBoxes: here.textBoxes, images: here.images, shapes: here.shapes,
+                    layerOrder: here.layerOrder, lockedRefs: here.lockedRefs ?? []))
             }
         }
         guard pending.isEmpty, !appendOnly || remoteCount == manifest.revision-baseline else { return nil }
@@ -97,7 +95,11 @@ extension NotebookStore {
         let mergedRevision = local + newCount
         guard mergedRevision >= manifest.revision, mergedRevision == manifest.revision || publishing else { return nil }
 
-        return try db.transaction {
+        let changed = Set(additions.keys)
+        let structure = try Self.readStructure(manifest, in: file)
+        var state = try ensureMergeState(for: id, note: note, persist: false)
+        if let other = structure?.state { state = state.merged(with: other) }
+        func apply() throws {
             guard try revision(id) == local, try NotebookFilePackage.verifiedDigest(file) == remote.digest else {
                 throw NoteError.invalid("文稿在打开期间改变，请重新打开")
             }
@@ -106,7 +108,7 @@ extension NotebookStore {
             for strokes in additions.values {
                 for stroke in strokes {
                     guard try db.query("SELECT 1 FROM stroke_order WHERE stroke=?",[.text(stroke.id.uuidString)],
-                                       read:{ _ in true }).isEmpty else { return nil }
+                                       read:{ _ in true }).isEmpty else { throw NativePackage.invalid }
                 }
             }
             for (page,strokes) in additions {
@@ -125,19 +127,35 @@ extension NotebookStore {
             if newCount > 0 {
                 try db.run("UPDATE docs SET revision=? WHERE id=?",[.int(Int64(mergedRevision)),.text(id.uuidString)])
             }
-            let result: NotebookFilePackage.State
-            if mergedRevision == manifest.revision {
-                guard try NotebookFilePackage.verifiedDigest(file) == remote.digest else { throw NativePackage.invalid }
-                result = remote
-            } else {
-                let pages = try note.pages.filter { outgoing[$0.id] != nil }.map(committedPage)
-                // A merge introduces ink that is not yet committed locally.
-                // Never let the previous writer's interrupted-save shortcut
-                // acknowledge this publication by revision alone.
-                result = try NotebookFilePackage.update(remote,at:file,pages:pages,revision:mergedRevision,
-                                                        cues:manifest.cues,writer:UUID(),position:readingPosition(for:note))
+            try saveMergeState(state, for: id)
+            for row in updates {
+                guard try strokes(on: row.page.id) == row.strokes else { throw NativePackage.invalid }
             }
-            return InkReceipt(publication:result,changed:Set(additions.keys))
         }
+        if mergedRevision == manifest.revision {
+            try db.transaction { try apply() }
+            // Do not retire the provider's objects while accepting a download.
+            let live = Set(manifest.entries.map(\.sha256))
+            let retired = (binding.retired ?? []).filter { !live.contains($0.sha256) }
+            try bind(id, at: url, writer: binding.writer, digest: remote.digest, revision: mergedRevision,
+                     fileDocumentID: id, retired: retired.isEmpty ? nil : retired, external: true,
+                     inkClock: bindingClock(for: manifest, in: file))
+            return changed
+        }
+        // This append-only protocol is also used by non-iCloud providers. Keep
+        // their remote-first paint order and publish only after the SQL commit.
+        let projection = try structure.map { archive in
+            try projectedStructureArchive(note: note, revision: mergedRevision, state: state, pages: updates,
+                audio: manifest.audio ?? [], cues: manifest.cues ?? [], reusing: archive)
+        }
+        let structureBytes = try projection.map { try structurePublicationData(for: $0).data }
+        return try commitPublication(id, at: url, actual: file, binding: binding, disk: remote,
+            local: local, revision: mergedRevision, clock: nil, changed: changed, replacing: nil) { folder in
+                try NotebookFilePackage.update(remote, at: file, pages: updates, revision: mergedRevision,
+                    cues: manifest.cues, writer: UUID(), position: readingPosition(for: note),
+                    pageStructure: structureBytes, staging: folder)
+            } apply: {
+                try apply()
+            }
     }
 }

@@ -87,16 +87,19 @@ def pack(source, target, from_json=False):
             raw = ng.bounded(source / "manifest.plist", ng.MAX_HEADER)
             header = ng.plist(raw, working_manifest=True)
         items, _ = ng.records(header)
+        page_root = stage if from_json else source
+        entries = ng.validate_snapshot(
+            header, lambda n: ng.plist(ng.bounded(page_root / ng.page_path(n), ng.MAX_PAGE)))
+        if len(entries) != len(items):
+            header = dict(header, entries=entries)
+            items, _ = ng.records(header)
         # Never impersonate the writer of a live working document.
-        if from_json or "fileWriter" in header or "readingPosition" in header or "inkClock" in header or "pageInkClocks" in header:
-            header.pop("fileWriter", None)
-            header.pop("readingPosition", None)
-            header.pop("inkClock", None)
-            header.pop("pageInkClocks", None)
+        working_fields = ("fileWriter", "readingPosition", *ng.SYNC_FIELDS)
+        if from_json or any(key in header for key in working_fields):
+            for key in working_fields:
+                header.pop(key, None)
             raw = encode(header, ng.MAX_HEADER)
 
-        page_root = stage if from_json else source
-        ng.validate_snapshot(header, lambda n: ng.plist(ng.bounded(page_root / ng.page_path(n), ng.MAX_PAGE)))
         audio = {a["resource"]["hash"]: a["resource"]["container"] for a in header.get("audio", [])}
         complete = stage / "book.ngexport"
         with complete.open("xb") as out:

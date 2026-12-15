@@ -20,8 +20,10 @@ BLOCK = 1024 * 1024
 MAX_HEADER = 16 * BLOCK
 MAX_PAGE = 128 * BLOCK
 MAX_INT = (1 << 63) - 1
-MAX_VERSION = 15
+MAX_VERSION = 16
 CUSTOM_COLOR_VERSION = 13
+AUDIO_CLOCK = "00000000-0000-0000-0000-00000000A0D0"
+SYNC_FIELDS = ("inkClock", "pageInkClocks", "pageStructure")
 COLOR_FIELDS = {"strokes": "inkColor", "textBoxes": "inkColor", "shapes": "color"}
 INK_PRESETS = {"graphite.v1", "red.v1", "blue.v1", "green.v1", "yellow.v1"}
 AUDIO = ("wav", "m4a", "aiff", "caf", "mp3", "aac")
@@ -147,6 +149,12 @@ def page_path(number):
     return Path("pages") / f"{number:06d}.plist"
 
 
+def metadata_reference(ref):
+    check(isinstance(ref, dict) and set(ref) == {"sha256", "size"}, "Invalid metadata reference")
+    check(integer(ref["size"], 1, MAX_PAGE), "Invalid metadata size")
+    return digest(ref["sha256"])
+
+
 def records(header, backup=False):
     """Return paths derived from validated kinds, hashes and page numbers only."""
     if backup:
@@ -162,6 +170,17 @@ def records(header, backup=False):
         check(isinstance(doc["pages"], list) and doc["pages"], "Missing pages")
         ids = [identity(p["id"]) for p in doc["pages"]]
         check(len(ids) == len(set(ids)), "Duplicate page ID")
+        if "pageStructure" in header:
+            check(header["version"] >= 16, "Page structure requires manifest v16")
+            metadata_reference(header["pageStructure"])
+        if "inkClock" in header:
+            check(type(header["inkClock"]) is bytes, "Invalid ink clock")
+        if "pageInkClocks" in header:
+            clocks = header["pageInkClocks"]
+            check("inkClock" not in header and isinstance(clocks, dict)
+                  and clocks.keys() <= set(ids) | {AUDIO_CLOCK}, "Invalid page clocks")
+            check(len({metadata_reference(ref) for ref in clocks.values()}) == len(clocks),
+                  "Duplicate page clock object")
     check(isinstance(entries, list), "Missing entry list")
     seen = set()
     result = []
@@ -261,7 +280,14 @@ def validate_snapshot(manifest, read_page):
               and integer(time["offsetMS"], 0, clips[time["clip"]]), "Invalid recording cue")
         cues.add(uid)
     stored = {(e["kind"], e["key"]) for e in manifest["entries"] if e["kind"] != "page"}
+    # A v16 working package can retain PDF and image objects for deleted
+    # pages. Only media referenced by the visible snapshot may be exported.
+    if "pageStructure" in manifest:
+        check(needed <= stored and all(kind in ("pdf", "image") for kind, _ in stored - needed),
+              "Missing or unreferenced media")
+        return [e for e in manifest["entries"] if e["kind"] == "page" or (e["kind"], e["key"]) in needed]
     check(needed == stored, "Missing or unreferenced media")
+    return manifest["entries"]
 
 
 def copy_record(stream, out, size, sha, separate=False):
@@ -271,7 +297,8 @@ def copy_record(stream, out, size, sha, separate=False):
         block = stream.read(min(remaining, BLOCK))
         check(block, "Truncated record")
         actual.update(block)
-        out.write(block)
+        if out is not None:
+            out.write(block)
         remaining -= len(block)
     check(actual.hexdigest() == sha, "Record SHA-256 mismatch")
     if separate:
@@ -318,28 +345,19 @@ def unpack(source, stage, stream):
         backup, raw = stream_header(stream)
     header = plist(raw, working_manifest=stream is None)
     items, total = records(header, backup)
+    structured = not backup and "pageStructure" in header
+    if structured:
+        check(stream is None, "Page structure requires a working package")
+        ref = header["pageStructure"]
+        with regular(source / "Objects" / ref["sha256"]) as obj:
+            copy_record(obj, None, ref["size"], ref["sha256"], separate=True)
     if stream is not None:
         check(os.fstat(stream.fileno()).st_size - stream.tell() == total, "Incorrect payload size")
     check(shutil.disk_usage(stage).free >= total, "Insufficient space even before JSON output")
     stem = "archive" if backup else "manifest"
     (stage / (stem + ".plist")).write_bytes(raw)
-    # Cloud convergence metadata is an embedded binary plist. Preserve the
-    # original manifest bytes, but never give a JSON edit a live writer clock.
-    view = header
-    if not backup and ("inkClock" in header or "pageInkClocks" in header):
-        if "inkClock" in header:
-            check(type(header["inkClock"]) is bytes, "Invalid ink clock")
-        if "pageInkClocks" in header:
-            clocks = header["pageInkClocks"]
-            check(isinstance(clocks, dict) and len(clocks) <= len(header["document"]["pages"]), "Invalid page clocks")
-            for key, ref in clocks.items():
-                identity(key)
-                check(isinstance(ref, dict) and set(ref) == {"sha256", "size"}, "Invalid page clock reference")
-                digest(ref["sha256"])
-                check(integer(ref["size"], 1, MAX_PAGE), "Invalid page clock size")
-        view = {key: value for key, value in header.items() if key not in ("inkClock", "pageInkClocks")}
-    write_json(stage / (stem + ".json"), view)
-    for entry, name, sha in items:
+
+    def extract_record(entry, name, sha):
         path = stage / name
         path.parent.mkdir(exist_ok=True)
         with path.open("xb") as out:
@@ -348,11 +366,14 @@ def unpack(source, stage, stream):
                     copy_record(obj, out, entry["size"], sha, separate=True)
             else:
                 copy_record(stream, out, entry["size"], sha)
+
+    for entry, name, sha in items:
+        if not structured or entry["kind"] == "page":
+            extract_record(entry, name, sha)
     if stream is not None:
         check(not stream.read(1), "Trailing bytes in stream")
-    else:
-        check(package_header(source) == raw, "Manifest changed during extraction")
     if backup:
+        write_json(stage / "archive.json", header)
         for db in ("notes.sqlite", "reading.sqlite"):
             with (stage / db).open("rb") as f:
                 check(f.read(16) == b"SQLite format 3\0", "Invalid SQLite header")
@@ -364,7 +385,25 @@ def unpack(source, stage, stream):
         write_json(file.with_suffix(".json"), page)
         return page
 
-    validate_snapshot(header, read_page)
+    entries = validate_snapshot(header, read_page)
+    if structured:
+        visible = {(e["kind"], e["key"]) for e in entries}
+        for entry, name, sha in items:
+            if entry["kind"] == "page":
+                continue
+            if (entry["kind"], entry["key"]) in visible:
+                extract_record(entry, name, sha)
+            else:
+                # Verify recovery-only media without writing its bytes to the extraction.
+                with regular(source / "Objects" / sha) as obj:
+                    copy_record(obj, None, entry["size"], sha, separate=True)
+        items, _ = records(dict(header, entries=entries))
+    if stream is None:
+        check(package_header(source) == raw, "Manifest changed during extraction")
+    # Retain the exact working manifest in the plist, never in editable JSON.
+    view = {key: value for key, value in header.items() if key not in SYNC_FIELDS}
+    view["entries"] = entries
+    write_json(stage / "manifest.json", view)
     # Friendly extensions for media. Backup paths above follow the SQLite store layout.
     audio = {a["resource"]["hash"]: a["resource"]["container"] for a in header.get("audio", [])}
     for entry, name, sha in items:

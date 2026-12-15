@@ -49,7 +49,9 @@ final class ImportIntegrityTests: XCTestCase {
         XCTAssertEqual(saved.revision,1)
         XCTAssertEqual(saved.pages.first?.strokes,[ink])
         let copied = try fm.contentsOfDirectory(atPath:copy.appendingPathComponent("Objects").path)
-        XCTAssertEqual(Set(copied),Set(live.manifest.entries.map(\.sha256)))
+        var expected = Set(live.manifest.entries.map(\.sha256))
+        if let structure = live.manifest.pageStructure { expected.insert(structure.sha256) }
+        XCTAssertEqual(Set(copied), expected)
         XCTAssertEqual(try Data(contentsOf:foreign),Data("Other version".utf8))
         XCTAssertEqual(try NotebookFilePackage.verifiedDigest(file),live.digest)
     }

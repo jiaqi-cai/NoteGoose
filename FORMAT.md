@@ -2,7 +2,7 @@
 
 **Your notes should outlive the app.** You can read, edit and rebuild an individual notebook independently. You can also extract the original PDFs, stored images and audio, page order, text, stroke samples and vector outlines separately. A compatible implementation can do all of this without launching NoteGoose, contacting a server or obtaining a decryption key.
 
-This specification covers files written by NoteGoose 0.4.2 (build 8). The container signature uses version 1. Notebook manifests support versions 1 through 15. In the sample library backup, the SQLite schema versions are 32 for notebook content and 3 for reading state. These versions are independent. Readers and writers should first verify the file signature, manifest version and resource digests. Start with a copy of your document.
+This specification covers files written by NoteGoose 0.5 (build 9). The container signature uses version 1. Notebook manifests support versions 1 through 16. NoteGoose 0.5 uses SQLite schema 33 for notebook content and 3 for reading state. The bundled sample backup retains schemas 32 and 3. These versions are independent. Readers and writers should first verify the file signature, manifest version and resource digests. Start with a copy of your document.
 
 [Ink, coordinates and SVG](docs/format/INK.md) · [Library backups, databases and queries](docs/format/BACKUP.md) · [Two hand-written JSON files](Examples/Hello/)
 
@@ -94,7 +94,7 @@ The signature consists of the 16 ASCII bytes of `NOTEGOOSELIBRARY` followed by a
 
 | Key | Type and rules |
 | --- | --- |
-| `version` | Integer feature version from 1 through 15. Choose it using the table below. |
+| `version` | Integer feature version from 1 through 16. Choose it using the table below. |
 | `revision` | Current revision, an integer from 0 through 2⁶³−2. Never use this value to count strokes or decide whether another writer’s changes conflict. |
 | `document` | A `Notebook` dictionary, described in the next section |
 | `entries` | An array of `Entry` records whose order determines the payload order |
@@ -103,7 +103,8 @@ The signature consists of the 16 ASCII bytes of `NOTEGOOSELIBRARY` followed by a
 | `fileWriter?` | UUID of the writer that published the working package. It identifies local writebacks. A new writer must never assume an existing writer’s identity. |
 | `readingPosition?` | Current reading anchor in a working package, `{pageID,point,alignment,zoom}`. The point uses current page coordinates, alignment gives the relative position in the viewport and zoom must be positive. Page bookmarks and the full reading database state are separate. |
 | `inkClock?` | Legacy working-package merge history stored as one binary plist. Read for compatibility with v0.2 files; new writers use `pageInkClocks`. See [ink synchronization](#ink-synchronization). |
-| `pageInkClocks?` | Optional dictionary from page UUID to `{sha256, size}`. The object holds that page's binary-plist merge register. Version 14 is required when this field is present. Readers can render or export without these objects. |
+| `pageInkClocks?` | Optional dictionary from page UUID to `{sha256, size}`. The object holds that page's binary-plist merge register. This field requires at least version 14. Readers can render or export without these objects. |
+| `pageStructure?` | Working package only. A `{sha256, size}` reference to an immutable [page structure archive](#page-structure) of 1 to 134,217,728 bytes. Requires version 16. |
 
 Each `Entry` is a dictionary `{kind,key,sha256,size}`. The size is a positive integer giving the payload length in bytes. The cumulative length must fit in UInt64. Each `(kind,key)` pair must be unique. Objects with identical payload hashes can have distinct identities.
 
@@ -118,7 +119,7 @@ When writing a complete notebook, the app emits all pages first, followed by thr
 
 ### Choosing the manifest version
 
-Use the highest version required by any feature present. The current decoder supports versions 1 through 15. Track the manifest version independently of the brush version, text layout version, SQLite schema version and final byte of the container signature.
+Use the highest version required by any feature present. The current decoder supports versions 1 through 16. Track the manifest version independently of the brush version, text layout version, SQLite schema version and final byte of the container signature.
 
 | Minimum version | Feature or condition |
 | ---: | --- |
@@ -137,8 +138,9 @@ Use the highest version required by any feature present. The current decoder sup
 | 13 | A stroke, shape or text box uses a custom `#RRGGBB` value for InkColor |
 | 14 | The working manifest carries `pageInkClocks` instead of the legacy `inkClock` |
 | 15 | A page clock uses `{strokes, objects}` and hybrid logical timestamps |
+| 16 | A working package references a page structure archive |
 
-When `--from-json` encounters a custom color, it automatically raises a supported earlier manifest version to v13. A working package with per-page clock objects uses v14. With preset colors alone, it preserves the input version. When reading a binary notebook, the tools reject custom colors in v1 through v12 and stop. Readers that support only v12 or earlier cannot open notebooks with custom colors.
+When `--from-json` encounters a custom color, it automatically raises a supported earlier manifest version to v13. Per-page clock objects require v14 or later. With preset colors alone, it preserves the input version. When reading a binary notebook, the tools reject custom colors in v1 through v12 and stop. Readers that support only v12 or earlier cannot open notebooks with custom colors.
 
 Document new features, read and write constraints and compatibility limits for future extensions. Add standalone samples and regression tests. Skipping a record can lose its meaning. Preserve the original file before handling a future version.
 
@@ -219,7 +221,7 @@ The Python source code in `Tools/` is licensed under the [Mozilla Public License
 
 The optional merge metadata belongs to a working package. The page objects contain the complete visible document. A v0.2 file stores one binary plist in `inkClock`. A v0.3 file stores one immutable object per page and lists `{sha256, size}` under `pageInkClocks`; manifest version 14 marks that layout. Version 15 changes each page clock object to `{strokes, objects}` and adds hybrid-logical timestamps. An older app rejects the newer version instead of ignoring the clock. New writers do not emit `inkClock`. The extractor preserves the original manifest in `manifest.plist`, omits both clock fields from editable JSON, and ignores the clock objects because they are not in the entry list. Exchange files omit them.
 
-For `inkClock`, the outer plist array alternates page UUIDs and their registers. For `pageInkClocks`, each v15 object is one page archive with a `strokes` register and an `objects` register. Each stroke register array alternates an original stroke UUID and a dictionary. Group partial-erase fragments under their original `fragmentOf` UUID. Each object register key is `image:<uuid>`, `shape:<uuid>`, `text:<uuid>`, `order` or `locks`. The special page UUID `00000000-0000-0000-0000-00000000A0D0` holds `clip:<uuid>` and `cue:<uuid>`. Each dictionary holds the following fields.
+For `inkClock`, the outer plist array alternates page UUIDs and their registers. For `pageInkClocks`, each v15 or v16 clock object is one page archive with a `strokes` register and an `objects` register. Each stroke register array alternates an original stroke UUID and a dictionary. Group partial-erase fragments under their original `fragmentOf` UUID. Each object register key is `image:<uuid>`, `shape:<uuid>`, `text:<uuid>`, `order` or `locks`. The special page UUID `00000000-0000-0000-0000-00000000A0D0` holds `clip:<uuid>` and `cue:<uuid>`. Each dictionary holds the following fields.
 
 | Field | Meaning |
 |---|---|
@@ -231,3 +233,21 @@ For `inkClock`, the outer plist array alternates page UUIDs and their registers.
 | `time?` | Hybrid logical time in milliseconds. Zero means a clock written before v15. A larger value wins after visibility; generation, hash and UUID break ties. |
 
 A greater visibility counter wins, then a greater hybrid logical time, then a greater generation, then the lexicographically greater hash. Objects with equal versions are identical; if the hashes differ, one deterministic winner is published and the other page state remains in version history. A missing entry alone cannot erase ink. The app keeps disputed states in its version history. Images, audio and linked objects merge per object; concurrent changes to the same object use the timestamp and deterministic tie-break. Independent editors should create a new exchange snapshot rather than reuse stale merge metadata. The reference implementation is in `Packages/Persistence/LiveInk.swift`.
+
+## Page structure
+
+NoteGoose 0.5 reads earlier notebooks and writes page history to v16 working packages. Older readers must reject v16. To render a notebook, follow the ordered pages in `document.pages` and the matching `page` entries. Never append pages from the recovery history to that list.
+
+The `pageStructure` reference points to a binary plist in `Objects/<sha256>`, outside the ordered entry stream. Verify its length and digest before use. If a transfer is incomplete, wait for the missing objects before merging or writing. A format 1 archive contains the following fields.
+
+| Field | Meaning |
+| --- | --- |
+| `format`, `document`, `revision` | Archive format number, notebook UUID and snapshot revision |
+| `clock` | A dictionary with `values` mapping replica identifiers to counters |
+| `pages` | Current page records with `id`, `page`, `order`, `contentHash`, `resources` and `clock` |
+| `tombstones` | Deleted page records. Each retains `pageID`, `page`, `order`, `contentHash`, a `recovery` page, `resources`, `deletedAtRevision` and `deletedAtClock` |
+| `state?` | Merge state with a document UUID, clock, and maps of pages and deletions by UUID |
+
+The merge state tracks visibility, geometry, content and order separately. A register records a causal context and candidates identified by replica and sequence number. Concurrent candidates can coexist. A concurrent edit can keep a deleted page visible. A later deletion that observes the edit prevents an older package from bringing the page back. See `Packages/Persistence/PageStructure.swift` and `PageStructureMerge.swift` for the Swift types.
+
+**Sharing a copy.** Deleted pages can retain writing and references to PDF or image resources. The working package may therefore contain more media than the current pages use. The Python extractor verifies the structure object and stores the original manifest in `manifest.plist`. Its editable JSON omits the merge fields and recovery-only entries. A new `.ngexport` omits this history and recovery-only media. Keep the original working package for synchronization. An original PDF can still include pages beyond the current selection.

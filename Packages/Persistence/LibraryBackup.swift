@@ -97,6 +97,15 @@ extension NotebookStore {
             if let error { throw error }
             guard let result else { throw NoteError.invalid("无法读取资料库备份") }
             try await Self.verifyBackup(at:scratch,entries:result.get())
+            // A restore creates independent files. It carries the committed
+            // edits, never the original provider's bookmarks or private stage.
+            // Detach receipts only in this validated, unpublished restore.
+            do {
+                let copy = try Database(scratch.appendingPathComponent("notes.sqlite"))
+                if try copy.query("PRAGMA user_version", read: { sqlite3_column_int($0, 0) }).first == 33 {
+                    try copy.run("UPDATE doc_sync SET pending=NULL WHERE pending IS NOT NULL")
+                }
+            }
             if progress?.isCancelled == true { throw CancellationError() }
             try files.moveItem(at:scratch,to:destination)
         }.value
@@ -127,8 +136,16 @@ extension NotebookStore {
             let statements = try schema(candidate), storedVersion = try version(candidate)
             let fingerprint = SHA256.hash(data:Data(statements.joined(separator:"\0").utf8)).map { String(format:"%02x",$0) }.joined()
             let legacy = storedVersion.flatMap { historical[filename]?[$0] } == fingerprint
-            let current = try storedVersion == version(baseline) && statements == schema(baseline)
-            guard let storedVersion, legacy || current else {
+            let baselineStatements = try schema(baseline)
+            let current = try storedVersion == version(baseline) && statements == baselineStatements
+            // v32 is the 0.4.2 schema immediately before doc_sync/page_sync.
+            // Accept it without adding an opaque fingerprint constant, using
+            // the trusted live baseline with only those two tables removed.
+            let v32 = filename == "notes.sqlite" && storedVersion == 32 &&
+                statements == baselineStatements.filter {
+                    !$0.contains(":doc_sync:") && !$0.contains(":page_sync:")
+                }
+            guard let storedVersion, legacy || current || v32 else {
                 throw NoteError.invalid("备份中的数据库版本或结构无法识别")
             }
             // Allow a full page plus SQLite row metadata. Leave unrelated

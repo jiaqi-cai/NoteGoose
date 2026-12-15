@@ -56,6 +56,7 @@ extension NotebookStore {
         // Private to this writer. Never trust an imported package to name files to remove.
         var retired: [NativePackage.Entry]? = nil
         var inkClock: Data? = nil
+        var blocked: String? = nil
 
         func accepts(_ state: NotebookFilePackage.State, localID: UUID, localRevision: Int) -> Bool {
             let actual = state.manifest.document.id
@@ -107,6 +108,16 @@ extension NotebookStore {
         try encoder.encode(link).write(to:linkURL(id),options:.atomic)
     }
 
+    public func syncBlockedReason(for id: UUID) throws -> String? {
+        try link(id)?.blocked
+    }
+
+    public func markSyncBlocked(_ id: UUID, reason: String?) throws {
+        guard var value = try link(id) else { return }
+        value.blocked = reason
+        try encoder.encode(value).write(to: linkURL(id), options: .atomic)
+    }
+
     private func unbind(_ id: UUID) throws {
         try FileManager.default.removeItem(at:linkURL(id))
         discardSearchIndex(for:id)
@@ -118,7 +129,7 @@ extension NotebookStore {
     /// Read the shared publication checkpoint, including commits by other scenes.
     public func hasUnpublishedEdits(_ id:UUID) throws -> Bool {
         guard let binding = try link(id) else { return true }
-        return try revision(id) != binding.revision
+        return try revision(id) != binding.revision || hasPending(for: id)
     }
 
     private func existingBinding(at url: URL, preferred: UUID) throws -> (UUID,FileLink)? {
@@ -222,7 +233,9 @@ extension NotebookStore {
             let file = directory.appendingPathComponent(name + NotebookFileKind.working.suffix,isDirectory:true)
             let temp = directory.appendingPathComponent("."+UUID().uuidString,isDirectory:true)
             defer { try? fm.removeItem(at:temp) }
-            let state = try NotebookFilePackage.write(snapshot,at:temp,replacing:nil,writer:writer,position:position,pdf:asset,image:imageURL,audio:audioURL)
+            let structure = try structurePublication(for:id)
+            let state = try NotebookFilePackage.write(snapshot,at:temp,replacing:nil,writer:writer,position:position,pdf:asset,image:imageURL,audio:audioURL,
+                                                      pageStructure:structure.data,extraResources:structure.resources)
             try fm.moveItem(at:temp,to:file)
             try NativePackage.syncDirectory(directory)
             try bind(id,at:file,writer:writer,digest:state.digest,revision:snapshot.revision,fileDocumentID:id,external:external)
@@ -257,27 +270,18 @@ extension NotebookStore {
               binding.digest != state.digest,
               let current = try link(id), current.writer == binding.writer, current.digest == binding.digest,
               current.revision == binding.revision, current.external == true,
-              let receipt = try receiveInk(id,baseline:binding.revision,local:revision(id),remote:state,
-                                           file:file,publishing:publishing) else { return nil }
-        let result = receipt.publication
-        // A provider may still need the preceding generation. Don't delete
-        // anything while reading another writer's publication.
-        let merged = result.digest != state.digest
-        let candidates = merged ? state.manifest.entries : (binding.retired ?? [])
-        let live = Set(result.manifest.entries.map(\.sha256))
-        let removed = candidates.filter { !live.contains($0.sha256) }
-        let writer = merged ? (result.manifest.fileWriter ?? binding.writer) : binding.writer
-        try bind(id,at:url,writer:writer,digest:result.digest,revision:result.manifest.revision,
-                 fileDocumentID:id,retired:removed.isEmpty ? nil : removed,external:true)
-        return receipt.changed
+              try !hasPending(for: id) else { return nil }
+        return try receiveInk(id, binding: binding, local: revision(id), remote: state,
+                              file: file, url: url, publishing: publishing)
     }
 
     /// A provider notification can race an active writer. Never publish or
     /// acknowledge pending local changes from a background read.
     public func refreshExternalInk(_ id:UUID) throws -> Set<UUID> {
         guard let url = try externalWorkingFile(for:id), let binding = try link(id),
-              try revision(id) == binding.revision else { return [] }
-        if let received = try reconcileCloud(id,at:url,binding:binding) {
+              try revision(id) == binding.revision || hasPending(for: id) else { return [] }
+        if let received = try reconcileCloud(id,at:url,binding:binding,receiveOnly:true) {
+            if try hasUnpublishedEdits(id) { return received }
             return received.union(try reconcileVersions(id,at:url))
         }
         return try Self.readSelectedFile(url) { file in
@@ -341,13 +345,15 @@ extension NotebookStore {
                 }
             } else {
                 let position = try readingPosition(for:id)
-                if old.manifest.document.id == id, let result = try updateWrittenPages(id,in:file,old:old,writer:link.writer,position:position) {
+                let structure = try structurePublication(for:id)
+                if old.manifest.document.id == id, let result = try updateWrittenPages(id,in:file,old:old,writer:link.writer,position:position,pageStructure:structure.data) {
                     state = result
                 } else {
                     let snapshot = try snapshot(id)
                     let clock = try clockForFullSave(snapshot,from:old,link:link)
                     clockArchive = clock
-                    state = try NotebookFilePackage.write(snapshot,at:file,replacing:old,writer:link.writer,position:position,pdf:asset,image:imageURL,audio:audioURL,pageInkClocks:clock?.pages)
+                    state = try NotebookFilePackage.write(snapshot,at:file,replacing:old,writer:link.writer,position:position,pdf:asset,image:imageURL,audio:audioURL,pageInkClocks:clock?.pages,
+                                                          pageStructure:structure.data,extraResources:structure.resources)
                 }
             }
             if state.digest != link.digest || localRevision != link.revision {
@@ -355,17 +361,14 @@ extension NotebookStore {
                 // Keep the preceding object generation through anchor-only writes and restarts.
                 var pending = link.digest == old.digest ? link.retired : nil
                 var expired: [NativePackage.Entry] = []
-                if !old.manifest.entries.elementsEqual(state.manifest.entries,by:{ $0.sha256 == $1.sha256 }) {
-                    let live = Set(state.manifest.entries.map(\.sha256))
-                    let removed = old.manifest.entries.filter { !live.contains($0.sha256) }
-                    if !removed.isEmpty {
-                        expired = pending ?? []
-                        if LocalDocuments.contains(file,in:LocalDocuments.home(for:root)) {
-                            expired.append(contentsOf:removed)
-                            pending = nil
-                        } else {
-                            pending = removed
-                        }
+                let removed = NotebookFilePackage.replacedObjects(from: old, by: state)
+                if !removed.isEmpty {
+                    expired = pending ?? []
+                    if LocalDocuments.contains(file,in:LocalDocuments.home(for:root)) {
+                        expired.append(contentsOf:removed)
+                        pending = nil
+                    } else {
+                        pending = removed
                     }
                 }
                 try bind(id,at:url,writer:link.writer,digest:state.digest,revision:localRevision == link.revision ? localRevision : state.manifest.revision,
@@ -388,13 +391,12 @@ extension NotebookStore {
     }
 
     private func updateWrittenPages(_ id: UUID, in file: URL, old: NotebookFilePackage.State, writer: UUID,
-                                    position: ReadingPosition?) throws -> NotebookFilePackage.State? {
-        try db.transaction(write:false) {
+                                    position: ReadingPosition?, pageStructure: Data) throws -> NotebookFilePackage.State? {
+        let update = try db.transaction(write:false) { () -> (pages: [CommittedPage], revision: Int, cues: [AudioCue]?)? in
             let current = try revision(id), previous = old.manifest.revision
             guard current >= previous else { throw NoteError.invalid("本机内容早于文件，未覆盖文稿") }
             if current == previous && position == old.manifest.readingPosition {
-                try NotebookFilePackage.verifyObjects(old,in:file)
-                return old
+                return ([], current, old.manifest.cues)
             }
             // Read the actual committed revisions. A second window may have
             // edited another page before the first window reaches publication.
@@ -417,9 +419,15 @@ extension NotebookStore {
                 let included = Set(old.manifest.document.pages.map(\.id))
                 return try clips.flatMap { try audioCues(for:$0.id) }.filter { included.contains($0.page) }
             }
-            return try NotebookFilePackage.update(old,at:file,pages:pages,revision:current,cues:cues?.isEmpty == true ? nil : cues,
-                                                  writer:writer,position:position)
+            return (pages, current, cues?.isEmpty == true ? nil : cues)
         }
+        guard let update else { return nil }
+        if update.revision == old.manifest.revision, position == old.manifest.readingPosition {
+            try NotebookFilePackage.verifyObjects(old, in: file)
+            return old
+        }
+        return try NotebookFilePackage.update(old,at:file,pages:update.pages,revision:update.revision,cues:update.cues,
+                                              writer:writer,position:position,pageStructure:pageStructure)
     }
 
     /// Resolve by file location, not embedded UUID: a Files duplicate initially
@@ -445,10 +453,17 @@ extension NotebookStore {
         defer { if access { url.stopAccessingSecurityScopedResource() } }
         // A bookmark can follow a Files move back into the local library.
         let inHome = !external && recoveryFolder.map { LocalDocuments.contains(url,in:$0) } == true
-        if !importedCopy, !inHome, Self.cloudPath(url) != nil,
+        if !importedCopy, !inHome,
            let (id,binding) = try existingBinding(at:url,preferred:UUID()),
-           try reconcileCloud(id,at:url,binding:binding,opening:true) != nil {
-            return try adoptFileName(id,at:url)
+           try Self.cloudPath(url) != nil || hasPending(for: id) {
+            do {
+                if try reconcileCloud(id,at:url,binding:binding,opening:true) != nil {
+                    return try adoptFileName(id,at:url)
+                }
+            } catch let blocked as SyncBlockedError {
+                try markSyncBlocked(id, reason: blocked.reason)
+                throw blocked
+            }
         }
         // Another scene can publish a new anchor without changing the document
         // revision. Read the manifest, local binding and objects under one grant.
@@ -531,7 +546,9 @@ extension NotebookStore {
                 let temp = folder.appendingPathComponent("."+UUID().uuidString,isDirectory:true)
                 defer { try? FileManager.default.removeItem(at:temp) }
                 let saved = try NotebookFilePackage.write(snapshot(id),at:temp,replacing:nil,writer:link.writer,
-                                                          position:readingPosition(for:id),pdf:asset,image:imageURL,audio:audioURL)
+                                                          position:readingPosition(for:id),pdf:asset,image:imageURL,audio:audioURL,
+                                                          pageStructure:try structureArchiveData(for:id),
+                                                          extraResources:try structurePublication(for:id).resources)
                 try FileManager.default.moveItem(at:temp,to:copy)
                 try NativePackage.syncDirectory(folder)
                 try bind(id,at:copy,writer:link.writer,digest:saved.digest,revision:saved.manifest.revision,fileDocumentID:id)
@@ -584,7 +601,7 @@ extension NotebookStore {
             // acknowledge another window's intervening, unpublished edit.
             if before == link.revision, try revision(id) == before + 1 {
                 try bind(id,at:url,writer:link.writer,digest:link.digest,revision:before+1,fileDocumentID:link.fileDocumentID,
-                         fileRevision:link.fileRevision ?? before,retired:link.retired,external:link.external == true)
+                         fileRevision:link.fileRevision ?? before,retired:link.retired,external:link.external == true,inkClock:link.inkClock)
             }
         }
         return try notebook(id)

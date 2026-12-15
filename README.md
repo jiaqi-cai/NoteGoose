@@ -77,19 +77,21 @@ Tap the magnifying glass to search PDF text and recognized handwriting. Handwrit
 
 ## One notebook on two iPads
 
+> **Upgrading to 0.5?** [Back up your library](#sharing-and-backups) and keep copies of your shared notebooks. Update every iPad that edits a notebook before opening it in 0.5. Once saved in the new v16 format, a working file will no longer open in 0.4.2 or earlier.
+
 1. In Files, put one `.notegoose` notebook in iCloud Drive. If it is already there, leave it in place.
 2. On each iPad, open NoteGoose and tap **the same file** in iCloud Drive. **Import a Copy** creates a separate notebook.
 3. Keep the page open. When iCloud delivers a saved change, NoteGoose updates the page after you finish any stroke or gesture in progress. The iPads can be on different networks.
 
-The current source merges new handwriting from both iPads. A stroke appears on the other iPad after you lift the Pencil, the change is saved and iCloud delivers it. Delivery can take time, especially after working offline. The app needs no local network permission.
+**Pages.** If both iPads insert a page, you keep both pages. You can also move a page on one iPad and write on it on the other. If you delete a page while the other iPad adds a stroke to it, the page stays visible. Review it after syncing and delete it again if you still want it gone.
 
-If one iPad erases a whole stroke while the other moves or recolors it, the erasure wins. Competing edits to the same stroke produce one complete result. On the iPad that merged the changes, look in **Version History** for a snapshot called **Ink before sync**. For changes to page order, layers, linked objects, pictures or recordings, work on one iPad at a time and let iCloud finish syncing before switching.
-
-Automatic merging now works object by object. Images, audio clips and cues, shapes, text boxes, layer order and locks are compared by UUID and a hybrid logical timestamp. New objects from both iPads are kept. If both iPads change the same object, the later version wins and the other version remains in **Version History**. Page order and page structure changes still ask you to use one iPad at a time.
+**Ink and media.** A whole-stroke erasure takes precedence over moving or recoloring that stroke. Images, shapes, text boxes, recordings, cues, layer order and locks merge independently. For competing edits, check **Version History** on the iPad that merged the changes.
 
 ## Saving and syncing
 
-Every stroke is committed to the local SQLite library first. The working file is published in the background. A slow file provider, a temporarily missing file or a structural difference never interrupts writing or opens a merge dialog; the note stays saved locally and the file sync is retried. Only a local storage failure or a corrupt library needs attention.
+NoteGoose saves each stroke to the local SQLite library first and updates the working file in the background. If a file provider is slow or unavailable, the app retries. After an interruption, it checks which changes reached the file before resuming.
+
+**If syncing pauses**, keep both copies. Incompatible page geometry, differences in recordings during a page-list merge, or diverging older files without shared page history can prevent a safe merge. NoteGoose reports the problem and preserves the local and external versions. Before continuing, back up the library on each iPad and keep a separate copy of the shared file.
 
 ## Sharing and backups
 

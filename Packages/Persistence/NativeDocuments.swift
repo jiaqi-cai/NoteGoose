@@ -40,6 +40,22 @@ extension NotebookStore {
             guard manifest.entries.filter({ $0.kind == .page }).map(\.key) == pages.map(\.id.uuidString) else {
                 throw NativePackage.invalid
             }
+            let structure: PageStructureArchive?
+            if manifest.pageStructure != nil {
+                let data = try Data(contentsOf: directory.appendingPathComponent("structure"))
+                let decoded = try PropertyListDecoder().decode(PageStructureArchive.self, from: data)
+                guard decoded.document == manifest.document.id else { throw NativePackage.invalid }
+                structure = decoded
+            } else {
+                structure = nil
+            }
+            let archiveResources = Set((structure?.pages.flatMap(\.resources) ?? []) +
+                                       (structure?.tombstones.flatMap(\.resources) ?? []))
+            let declaredAudio = Set((manifest.audio ?? []).map { $0.resource.hash })
+            guard Set(archiveResources.filter { $0.kind == "audio" }.map(\.hash)).isSubset(of: declaredAudio) else {
+                throw NoteError.invalid("恢复分支中的音频资源暂未支持")
+            }
+            let archivePDFs = Set(archiveResources.filter { $0.kind == "pdf" }.map(\.hash))
             var versionLabel = incomingLabel
             var sources = [String:[NotePage]](), images = [String:ImageResource]()
             var audioResources = [String:AudioResource]()
@@ -67,7 +83,8 @@ extension NotebookStore {
             }
             var required = Set(pages.compactMap(note.hash(for:)))
             if let primary = note.sourceHash { required.insert(primary) }
-            guard required == Set(sources.keys) else { throw NativePackage.invalid }
+            guard required.isSubset(of: Set(sources.keys)),
+                  Set(sources.keys).isSubset(of: required.union(archivePDFs)) else { throw NativePackage.invalid }
             for page in pages {
                 try Task.checkCancellation()
                 guard manifest.version >= 8 || page.bookmarks?.isEmpty != false,
@@ -78,7 +95,7 @@ extension NotebookStore {
                           source[index].mapping == page.physicalMapping else { throw NativePackage.invalid }
                 }
             }
-            return try await self.installNative(manifest,from:directory,images:images,folder:folder,copyIfPresent:copyIfPresent,copyTitle:copyTitle,incomingLabel:versionLabel,delivery:delivery)
+            return try await self.installNative(manifest,from:directory,images:images,folder:folder,copyIfPresent:copyIfPresent,copyTitle:copyTitle,incomingLabel:versionLabel,delivery:delivery,structure:structure,archiveResources:archiveResources)
         }
         return try await withTaskCancellationHandler {
             try await task.value
@@ -87,7 +104,7 @@ extension NotebookStore {
         }
     }
 
-    private func installNative(_ manifest: NativePackage.Manifest, from directory: URL, images: [String:ImageResource], folder: UUID?, copyIfPresent: Bool, copyTitle:String?,incomingLabel:String?,delivery:Delivery?) throws -> ImportedNotebook {
+    private func installNative(_ manifest: NativePackage.Manifest, from directory: URL, images: [String:ImageResource], folder: UUID?, copyIfPresent: Bool, copyTitle:String?,incomingLabel:String?,delivery:Delivery?,structure:PageStructureArchive?,archiveResources:Set<StructureResource>) throws -> ImportedNotebook {
         try Task.checkCancellation()
         let source = manifest.document
         var createdFiles = [URL]()
@@ -186,7 +203,16 @@ extension NotebookStore {
                     let target = AudioStamp(clip:identities.id(cue.time.clip),offsetMS:cue.time.offsetMS)
                     try insertCue(AudioCue(id:identities.id(cue.id),page:identities.id(cue.page),stroke:cue.stroke.map { identities.id($0) },time:target))
                 }
-                guard usedImages == Set(images.keys) else { throw NativePackage.invalid }
+                let archivedImages = Set(archiveResources.filter { $0.kind == "image" }.map(\.hash))
+                guard usedImages.union(archivedImages) == Set(images.keys) else { throw NativePackage.invalid }
+                if let structure {
+                    if note.id == source.id {
+                        try installStructureArchive(structure, for: note.id)
+                    } else {
+                        // A copied notebook gets an independent sync history.
+                        _ = try ensureMergeState(for: note.id, note: note)
+                    }
+                }
                 try db.run("UPDATE docs SET revision=? WHERE id=?",[.int(Int64(manifest.revision)),.text(note.id.uuidString)])
                 var version:UUID?
                 if different,let incomingLabel {

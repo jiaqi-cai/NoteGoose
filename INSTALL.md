@@ -43,6 +43,8 @@ Open NoteGoose again and [try your first notebook](README.md#your-first-notebook
 
 ## Renew or update
 
+> **Upgrading to 0.5** changes the working file format and the local library schema. Once a notebook has been saved as v16, NoteGoose 0.4.2 and earlier cannot open it. Keep a pre-update backup and update all devices that edit the same notebook before opening it in 0.5.
+
 Before an update, wait for the latest edits to appear on this iPad, then [back up your library](README.md#sharing-and-backups) and save the backup outside the NoteGoose folder. Keep a separate copy of any important files stored elsewhere. If you use two iPads, update both before editing the same iCloud Drive notebook.
 
 - **To renew**, use the same IPA. You can also configure automatic refresh in Sideloadly and check that your computer can reach the iPad.

@@ -41,6 +41,10 @@ package enum NativePackage {
         // points at immutable objects; `inkClock` is the v0.2 single-blob form.
         package var pageInkClocks: [String: ClockEntry]? = nil
         package var inkClock: Data? = nil
+        // v16 page-structure archive. It is an immutable object beside the page
+        // and media records. Older readers reject v16 rather than silently
+        // dropping the archive.
+        package var pageStructure: ClockEntry? = nil
 
         package func supportsColors(of page:CommittedPage) -> Bool {
             version >= NativePackage.customColorVersion || !NativePackage.hasCustomColors(page)
@@ -64,6 +68,7 @@ package enum NativePackage {
     package static let maxPage = 128*1024*1024
     package static let customColorVersion = 13
     package static let pageClockVersion = 15
+    package static let pageStructureVersion = 16
     package static let audioClockPage = UUID(uuidString:"00000000-0000-0000-0000-00000000A0D0")!
 
     // Per-run text RGBA predates custom object colors and has its own version gate.
@@ -84,7 +89,7 @@ package enum NativePackage {
     }
 
     package static func validateManifest(_ manifest:Manifest) throws -> UInt64 {
-        guard (1...15).contains(manifest.version) else { throw NoteError.invalid("不支持此原生笔记包版本") }
+        guard (1...16).contains(manifest.version) else { throw NoteError.invalid("不支持此原生笔记包版本") }
         guard manifest.revision >= 0, manifest.revision < Int.max, !manifest.document.pages.isEmpty else { throw invalid }
         var bytes:UInt64 = 0
         var keys = Set<String>()
@@ -106,6 +111,11 @@ package enum NativePackage {
                       validHash(clock.sha256), clock.size > 0,
                       clock.size <= maxPage, hashes.insert(clock.sha256).inserted else { throw invalid }
             }
+        }
+        if let structure = manifest.pageStructure {
+            guard manifest.version >= pageStructureVersion,
+                  validHash(structure.sha256), structure.size > 0,
+                  structure.size <= maxPage else { throw invalid }
         }
         return bytes
     }

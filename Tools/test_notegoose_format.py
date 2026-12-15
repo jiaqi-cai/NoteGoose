@@ -94,6 +94,74 @@ class PortableFormat(unittest.TestCase):
         writer.pack(self.src, self.out)
         self.assertNotIn("pageInkClocks", split(self.out, ng.EXPORT)[0])
 
+    def test_v16_exports_only_visible_records_and_accepts_the_audio_clock(self):
+        cloud = shutil.copytree(WORK, self.root / "Working.notegoose")
+        manifest = cloud / "Manifest.ng"
+        header = plistlib.loads(manifest.read_bytes()[32:])
+        original = list(header["entries"])
+
+        def store(data):
+            sha = hashlib.sha256(data).hexdigest()
+            (cloud / "Objects" / sha).write_bytes(data)
+            return {"sha256": sha, "size": len(data)}
+
+        extra = []
+        for kind, data in [("pdf", b"%PDF-deleted page"), ("image", b"\xff\xd8deleted image")]:
+            ref = store(data)
+            header["entries"].append(dict(ref, kind=kind, key=ref["sha256"]))
+            extra.append({"kind": kind, "hash": ref["sha256"]})
+        archive = {"format": 1, "document": header["document"]["id"],
+                   "tombstones": [{"resources": extra, "recovery": "deleted note"}]}
+        header["pageStructure"] = store(plistlib.dumps(archive, fmt=plistlib.FMT_BINARY))
+        pages = [page["id"] for page in header["document"]["pages"]]
+        header["pageInkClocks"] = {uid: store(uid.encode()) for uid in pages + [ng.AUDIO_CLOCK]}
+        header["version"] = 16
+        raw = plistlib.dumps(header, fmt=plistlib.FMT_BINARY)
+        manifest.write_bytes(hashlib.sha256(raw).digest() + raw)
+
+        ng.extract(cloud, self.src)
+        self.assertEqual((self.src / "manifest.plist").read_bytes(), raw)
+        view = read(self.src / "manifest.json")
+        self.assertEqual(view["entries"], original)
+        self.assertFalse(set(ng.SYNC_FIELDS).intersection(view))
+        self.assertEqual(svg.convert(self.src, self.root / "svg")["ink"], 1)
+        for ref in extra + [{"hash": header["pageStructure"]["sha256"]}]:
+            self.assertFalse(any(ref["hash"] in p.name for p in self.src.rglob("*")))
+        for mode in (False, True):
+            out = self.root / f"visible-{mode}.ngexport"
+            writer.pack(self.src, out, from_json=mode)
+            packed, body = split(out, ng.EXPORT)
+            self.assertFalse(set(ng.SYNC_FIELDS).intersection(packed))
+            self.assertEqual([e["key"] for e in packed["entries"]], [e["key"] for e in original])
+            self.assertNotIn(b"deleted", body)
+            ng.extract(out, self.root / f"checked-{mode}")
+
+    def test_structure_reference_is_bound_to_v16_working_packages_and_verified(self):
+        header, body = split(STREAM, ng.EXPORT)
+        cloud = shutil.copytree(WORK, self.root / "Working.notegoose")
+        data = plistlib.dumps({"format": 1}, fmt=plistlib.FMT_BINARY)
+        sha = hashlib.sha256(data).hexdigest()
+        ref = {"size": len(data), "sha256": sha}
+        self.reject(assemble(ng.EXPORT, dict(header, version=16, pageStructure=ref), body))
+        obj = cloud / "Objects" / sha
+        obj.write_bytes(data)
+
+        def reject_working(version, reference):
+            raw = plistlib.dumps(dict(header, version=version, pageStructure=reference), fmt=plistlib.FMT_BINARY)
+            (cloud / "Manifest.ng").write_bytes(hashlib.sha256(raw).digest() + raw)
+            with self.assertRaises((ValueError, OSError)):
+                ng.extract(cloud, self.src)
+            self.assertFalse(self.src.exists())
+
+        reject_working(15, ref)
+        for invalid in (dict(ref, size=True), dict(ref, size=ng.MAX_PAGE+1),
+                        dict(ref, size=len(data)-1), dict(ref, sha256="../bad")):
+            reject_working(16, invalid)
+        obj.write_bytes(b"x" * len(data))
+        reject_working(16, ref)
+        obj.unlink()
+        reject_working(16, ref)
+
     def test_real_swift_exchange_and_working_package(self):
         ng.extract(STREAM, self.src)
         work = self.root / "work"
@@ -220,7 +288,7 @@ class PortableFormat(unittest.TestCase):
         manifest = read(self.src / "manifest.json")
         page = read(self.src / "pages/000001.json")
         for version, color in ((1, "#11223344"), (13, "#112233\n"), (True, "#112233"),
-                               (0, "#112233"), (16, "#112233")):
+                               (0, "#112233"), (17, "#112233")):
             with self.subTest(version=version, color=color):
                 page["shapes"][0]["color"] = color
                 save(self.src / "pages/000001.json", page)
@@ -285,7 +353,7 @@ class PortableFormat(unittest.TestCase):
 
     def test_manifest_and_references(self):
         baseline, body = split(STREAM, ng.EXPORT)
-        for key, val in [("version", 16), ("revision", True), ("revision", -1),
+        for key, val in [("version", 17), ("revision", True), ("revision", -1),
                          ("revision", 2**63 - 1), ("version", 0)]:
             self.reject(assemble(ng.EXPORT, {**baseline, key: val}, body))
         for key, val in [("size", True), ("size", ng.MAX_PAGE+1), ("key", "../bad"), ("kind", "external")]:

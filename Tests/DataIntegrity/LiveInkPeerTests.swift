@@ -114,25 +114,51 @@ extension LiveInkTests {
         }
         let first = try publication(one), second = try publication(two)
         let before = try await a.snapshot(doc.id)
+        let beforeState = try await a.mergeState(for:doc.id)
+        let beforeLink = try await a.link(doc.id)
         let originalDigest = try NotebookFilePackage.verifiedDigest(one)
         let remote = try NotebookFilePackage.read(second)
         let remotePage = try XCTUnwrap(remote.manifest.entries.first { $0.key == page.uuidString })
+        let structure = try XCTUnwrap(remote.manifest.pageStructure)
+        let clocks = try XCTUnwrap(remote.manifest.pageInkClocks)
         let object = "Objects/"+remotePage.sha256
         XCTAssertFalse(FileManager.default.fileExists(atPath:one.appendingPathComponent(object).path))
+        func checkIncompleteTransfer() async throws {
+            do {
+                let premature = try await a.refreshExternalInk(doc.id)
+                XCTAssertTrue(premature.isEmpty)
+            } catch is NoteError {} catch is CocoaError {}
+            let incomplete = try await a.snapshot(doc.id)
+            let state = try await a.mergeState(for:doc.id)
+            let pending = try await a.loadPending(for:doc.id)
+            let checkpoint = try await a.link(doc.id)
+            XCTAssertEqual(checkpoint?.digest,originalDigest)
+            XCTAssertEqual(checkpoint?.revision,beforeLink?.revision)
+            XCTAssertEqual(checkpoint?.inkClock,beforeLink?.inkClock)
+            XCTAssertEqual(incomplete.revision,before.revision)
+            XCTAssertEqual(incomplete.pages[0].strokes,original+left)
+            XCTAssertEqual(state,beforeState)
+            XCTAssertNil(pending)
+            XCTAssertEqual(try NotebookFilePackage.verifiedDigest(one),remote.digest)
+        }
         // Provider publishes the index before the page becomes readable.
         try Data(contentsOf:second.appendingPathComponent("Manifest.ng"))
             .write(to:one.appendingPathComponent("Manifest.ng"),options:.atomic)
-        do {
-            let premature = try await a.refreshExternalInk(doc.id)
-            XCTAssertTrue(premature.isEmpty)
-        } catch is NoteError {} catch is CocoaError {}
-        let incomplete = try await a.snapshot(doc.id)
-        let checkpoint = try await a.link(doc.id)
-        XCTAssertEqual(checkpoint?.digest,originalDigest)
-        XCTAssertEqual(incomplete.revision,before.revision)
-        XCTAssertEqual(incomplete.pages[0].strokes,original+left)
-        XCTAssertEqual(try NotebookFilePackage.verifiedDigest(one),remote.digest)
+        try await checkIncompleteTransfer()
         try FileManager.default.copyItem(at:second.appendingPathComponent(object),to:one.appendingPathComponent(object))
+        try await checkIncompleteTransfer()
+        // Even after the page and its ink clocks arrive, v16 still depends on
+        // the structure archive. A retry must leave both branches intact.
+        for clock in clocks.values {
+            let path = "Objects/"+clock.sha256
+            if !FileManager.default.fileExists(atPath:one.appendingPathComponent(path).path) {
+                try FileManager.default.copyItem(at:second.appendingPathComponent(path),to:one.appendingPathComponent(path))
+            }
+        }
+        let archive = "Objects/"+structure.sha256
+        XCTAssertFalse(FileManager.default.fileExists(atPath:one.appendingPathComponent(archive).path))
+        try await checkIncompleteTransfer()
+        try FileManager.default.copyItem(at:second.appendingPathComponent(archive),to:one.appendingPathComponent(archive))
         let received = try await a.refreshExternalInk(doc.id)
         XCTAssertEqual(received,[page])
         let onB = try await deliver(first,to:two,in:b,doc)
@@ -339,8 +365,11 @@ extension LiveInkTests {
         let clocks = try NotebookFilePackage.readClocks(state.manifest,in:folder)
         XCTAssertEqual(clocks?.count,200)
     }
+}
 
-    private func imageFixture(_ root:URL, name:String = "a", red:CGFloat = 0.1, green:CGFloat = 0.4) throws -> ImageSource {
+extension XCTestCase {
+    // Use disposable images for both ink and page-structure merge tests.
+    func imageFixture(_ root:URL, name:String = "a", red:CGFloat = 0.1, green:CGFloat = 0.4) throws -> ImageSource {
         let url = root.appendingPathComponent("merge-\(name).png")
         let canvas = try XCTUnwrap(CGContext(data:nil,width:32,height:20,bitsPerComponent:8,
             bytesPerRow:128,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.noneSkipLast.rawValue))
@@ -352,7 +381,7 @@ extension LiveInkTests {
         return try ImageSource.fromProvider(url)
     }
 
-    private func audioFixture(_ root:URL) throws -> PreparedAudio {
+    func audioFixture(_ root:URL) throws -> PreparedAudio {
         let file = root.appendingPathComponent("merge-\(UUID().uuidString).wav")
         let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate:16000,channels:1))
         try autoreleasepool {
@@ -364,7 +393,9 @@ extension LiveInkTests {
         }
         return try PreparedAudio(file)
     }
+}
 
+extension LiveInkTests {
     func testInkMergesWhenPagesHaveTheSameImageAndAudio() async throws {
         let base = try NativePackage.directory()
         defer { try? FileManager.default.removeItem(at:base) }
@@ -409,7 +440,6 @@ extension LiveInkTests {
         XCTAssertEqual(snap.cues.count,1)
         let cold = try NotebookStore(root:base.appendingPathComponent("C"))
         let reopened = try await cold.openWorkingFile(first,external:true){_ in []}
-        print("STEP5",reopened.id)
         let frozen = try await cold.snapshot(reopened.id)
         XCTAssertEqual(frozen.pages[0].images,[picture])
         XCTAssertEqual(frozen.audio.count,1)
@@ -449,7 +479,6 @@ extension LiveInkTests {
         XCTAssertEqual(Set(snap.audio.map(\.resource.hash)),Set([audioA.clip.resource.hash,audioB.clip.resource.hash]))
         let cold = try NotebookStore(root:base.appendingPathComponent("C"))
         let reopened = try await cold.openWorkingFile(first,external:true){_ in []}
-        print("STEP5",reopened.id)
         let frozen = try await cold.snapshot(reopened.id)
         XCTAssertEqual(Set(frozen.pages[0].images.map(\.resource.hash)),Set([imageA.resource.hash,imageB.resource.hash]))
         XCTAssertEqual(Set(frozen.audio.map(\.resource.hash)),Set([audioA.clip.resource.hash,audioB.clip.resource.hash]))
@@ -485,7 +514,18 @@ extension LiveInkTests {
         XCTAssertEqual(moved.pages[0].images[0].id,picture.id)
         XCTAssertTrue(moved.pages[0].images[0].frame != picture.frame)
         let versions = try await a.versions(of:doc.id)
-        XCTAssertFalse(versions.isEmpty)
+        let saved = try XCTUnwrap(versions.first)
+        let branch = try await a.versionSnapshot(saved.id, of: doc.id)
+        XCTAssertEqual(branch.pages[0].images.first?.resource, picture.resource)
+        XCTAssertNotEqual(branch.pages[0].images, moved.pages[0].images)
+        let backup = base.appendingPathComponent("Image.ngbackup")
+        try await a.exportLibraryBackup(to: backup)
+        let restored = base.appendingPathComponent("ImageRestored")
+        try await NotebookStore.restoreLibraryBackup(backup, to: restored)
+        let cold = try NotebookStore(root: restored)
+        let recovered = try await cold.versionSnapshot(saved.id, of: doc.id)
+        XCTAssertEqual(recovered.pages, branch.pages)
+        XCTAssertEqual(try NotebookStore.hash(cold.imageURL(picture.resource.hash)), picture.resource.hash)
     }
 
     func testImageDeletionPropagatesWhileInkIsAdded() async throws {

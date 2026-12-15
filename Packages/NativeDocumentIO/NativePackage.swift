@@ -203,6 +203,9 @@ extension NativePackage {
               let data = try input.read(upToCount:Int(length)), data.count == length,
               Data(SHA256.hash(data:data)) == hash else { throw invalid }
         let (manifest,bodySize) = try validateManifest(data)
+        guard manifest.pageStructure == nil else {
+            throw NoteError.invalid("单文件交换格式暂不支持页面结构归档，请使用工作文稿目录")
+        }
         let start = try input.offset()
         guard start <= total, bodySize == total-start else { throw invalid }
         return try stage(manifest,bytes:bodySize,in:directory) { entry,file in

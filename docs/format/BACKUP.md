@@ -1,6 +1,6 @@
 # NoteGoose library backup format (`.ngbackup`)
 
-This specification covers container v1, notes database v32 and reading database v3. Each has its own version number. To read a document in its current state, verify the container, extract both SQLite snapshots and their resources in directory order, then assemble the objects using the page array in `docs.metadata`. To read a saved version, use `notebook_versions` and `version_pages`. Both methods work without replaying the undo log or running NoteGoose.
+This specification covers container v1, notes database v33 and reading database v3. Each has its own version number. To read a document in its current state, verify the container, extract both SQLite snapshots and their resources in directory order, then assemble the objects using the page array in `docs.metadata`. To read a saved version, use `notebook_versions` and `version_pages`. Both methods work without replaying the undo log or running NoteGoose.
 
 ## 1. File layout
 
@@ -47,7 +47,7 @@ PRAGMA integrity_check(1);
 PRAGMA foreign_key_check;
 ```
 
-Each row of the `SELECT` above contains a single string. Encode the rows as UTF-8 in query order, join them with a single NUL byte between rows and compute the SHA-256 digest. Omit the trailing separator, preserve whitespace and leave the SQL unchanged. The fingerprints below identify the schema for each version. For current databases, the app compares the version and the array of schema SQL strings directly. For earlier databases, it compares the version and fingerprint. Even with identical columns, a rebuilt database may fail to restore if its whitespace, triggers or indexes differ.
+Each row of the `SELECT` above contains a single string. Encode the rows as UTF-8 in query order, join them with a single NUL byte between rows and compute the SHA-256 digest. Omit the trailing separator, preserve whitespace and leave the SQL unchanged. The fingerprints below identify the schema for each version. For current databases, the app compares the version and the array of schema SQL strings directly. For v32 it compares schema SQL with the two v33 tables excluded. For older supported databases, it compares the version and fingerprint. Even with identical columns, a rebuilt database may fail to restore if its whitespace, triggers or indexes differ.
 
 | File | `user_version` | Schema SHA-256 |
 | --- | --- | --- |
@@ -59,13 +59,14 @@ Each row of the `SELECT` above contains a single string. Encode the rows as UTF-
 | notes.sqlite | 28, 29, 30 | `b4beb7aebb82ea8e98b0fb5ce50761c38383edfb434416a38e837ac2687a8121` |
 | notes.sqlite | 31 | `d7ee82465044823ebfae595cfb13f109ea629e0bce13fa086b4d2ec3a34b6dda` |
 | notes.sqlite | 32 | `6b95a9416f4f06744e1dee5a2e67755e5b2eb17ed603f5530ba648025c4db4f4` |
+| notes.sqlite | 33 | `c1fe21ae441584033284515a54eda6c7a71d83b15ccd6ac143716953fa7e4a6e` |
 | reading.sqlite | 3 | `05c2c67b12d390944b6dfc2bebba520a91bf5e525bd2e2ccb346169893d7212f` |
 
-The tables available for queries depend on the notes database version. Audio first appeared in v23, recording drafts in v24, favorite documents and tags in v25, page bookmarks in v26 and PDF templates in v27. Version 28 added a trigger to clear linked redo branches. Version 31 introduced four tables for saved versions. Version 32 added records of documents received through sharing. The SQL below targets v32. For earlier databases, identify the version using the table above and omit tables introduced later. The notes database can migrate from a wider range of starting versions than the archive restore process accepts.
+The tables available for queries depend on the notes database version. Audio first appeared in v23, recording drafts in v24, favorite documents and tags in v25, page bookmarks in v26 and PDF templates in v27. Version 28 added a trigger to clear linked redo branches. Version 31 introduced four tables for saved versions. Version 32 added records of documents received through sharing. Version 33 adds document and page synchronization state. The sample archive uses v32. The SQL for reading visible pages works with both versions. For earlier databases, identify the version using the table above and omit tables introduced later. The notes database can migrate from a wider range of starting versions than the archive restore process accepts.
 
 ## 3. SQLite data dictionary
 
-The notes database has 31 tables, one view and seven triggers. The reading database has four tables. The tables below list columns in physical order. Columns without a type suffix are TEXT. The suffix `:I` means INTEGER, `:B` means BLOB and `?` means the application allows a null value. SQLite permits NULL in some `TEXT PRIMARY KEY` columns of ordinary rowid tables. Readers must still reject missing identifiers and hashes. UUIDs use uppercase text with hyphens. Keep sequence numbers, relative millisecond offsets and Unix timestamps distinct.
+The v33 notes database has 33 tables, one view and seven triggers. The reading database has four tables. The tables below list columns in physical order. Columns without a type suffix are TEXT. The suffix `:I` means INTEGER, `:B` means BLOB and `?` means the application allows a null value. SQLite permits NULL in some `TEXT PRIMARY KEY` columns of ordinary rowid tables. Readers must still reject missing identifiers and hashes. UUIDs use uppercase text with hyphens. Keep sequence numbers, relative millisecond offsets and Unix timestamps distinct.
 
 ### Documents and resources in notes.sqlite
 
@@ -80,6 +81,10 @@ The notes database has 31 tables, one view and seven triggers. The reading datab
 | `library_tags` | `doc, key, title` | `(doc,key)`. Display `title` and sort by `key`. To derive the key, trim leading and trailing whitespace and newlines, normalize to NFC, then fold case and character width using the `en_US_POSIX` locale |
 | `pdf_templates` | `id, name, hash, page:B` | `id`. The PDF template hash and a `page` encoded as a NotePage with a source page index |
 | `shared_deliveries` | `id, hash, doc` | `id`. The received item’s UUID, the original input file hash and the destination document UUID. The hash allows duplicate detection on receipt and may have no corresponding library resource |
+| `doc_sync` | `doc, replica, clock:B, tombstones:B, metadata:B, pending:B?` | `doc`. Replica identity, page history and an optional pending working-file update |
+| `page_sync` | `page, geometry:B, content:B, ordering:B` | `page`. Geometry, content and ordering metadata for the page |
+
+A restore into a separate library clears `doc_sync.pending`. Locally committed notes are already in the database. The restored library must not replay an interrupted write to the original working file. Use `docs.metadata` for the current page list.
 
 ### Page objects in notes.sqlite
 

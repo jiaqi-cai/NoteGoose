@@ -6,7 +6,7 @@ Run this command from the directory containing `Package.swift` on an Apple silic
 swift test -c release --filter DataIntegrityTests
 ```
 
-Expect **33 XCTest cases with zero failures and zero skips**. Each case creates its own temporary library and generates the documents, images or PDFs it needs. The tests run offline, without a signing identity, simulator, iPad or personal notebooks.
+Expect **76 XCTest cases with zero failures and zero skips**. Each case creates its own temporary library and generates the documents, images or PDFs it needs. The tests run offline, without a signing identity, simulator, iPad or personal notebooks.
 
 ## What the tests check
 
@@ -22,6 +22,15 @@ Expect **33 XCTest cases with zero failures and zero skips**. Each case creates 
 | [Concurrent edits](Tests/DataIntegrity/LiveInkPeerTests.swift) | 13 | Two independent stores converge after incomplete transfers, moves, color changes, partial and whole erasures, undo, replay, conflicts, a 200,000-stroke clock, the legacy clock, identical images and audio, two different images and recordings, concurrent image moves with HLC history, and image deletion plus ink on the other iPad. |
 | [Batch ink commit](Tests/DataIntegrity/BatchInkTests.swift) | 1 | Finished strokes reach SQLite in one transaction before any file publication. A missing audio link is dropped without losing the stroke. |
 | [Backup retention](Tests/DataIntegrity/FolderBackupRetentionTests.swift) | 1 | Nine automatic backups leave seven app-created files. A manually placed backup is never removed. |
+| [Page history on disk](Tests/DataIntegrity/PageStructureClosedLoopTests.swift) | 1 | Page edits, embedded images and recovery data survive a save and a fresh open. |
+| [Structure format](Tests/DataIntegrity/PageStructureFormatTests.swift) | 4 | A v16 archive round-trips. A mismatched version, damaged object or oversized archive fails safely. |
+| [Older files and recordings](Tests/DataIntegrity/PageStructureLegacyTests.swift) | 5 | Upgrade preserves content. Unsafe merges involving older files or different recordings preserve both sides. |
+| [Merge state](Tests/DataIntegrity/PageStructureMergeStateTests.swift) | 4 | Replicas preserve concurrent candidates and resolve page order and visibility consistently. |
+| [Schema upgrade](Tests/DataIntegrity/PageStructureMigrationTests.swift) | 2 | Migration and backup restore from v32 preserve the notebook and initialize synchronization state. |
+| [Page edits across stores](Tests/DataIntegrity/PageStructureRealMergeTests.swift) | 14 | Added, moved and deleted pages converge with concurrent writing. Old files cannot revive an observed deletion. Incompatible geometry pauses sync. |
+| [Interrupted ink updates](Tests/DataIntegrity/CloudInkPendingTests.swift) | 10 | Recovery verifies exact file contents after interruptions, corrupted objects and edits from a third writer. |
+| [Pending update size](Tests/DataIntegrity/CloudPendingSizeTests.swift) | 1 | A one-page edit in a 24-page notebook stages the changed objects and keeps the database record small. |
+| [Other file providers](Tests/DataIntegrity/ProviderPendingTests.swift) | 2 | Concurrent changes and interrupted updates survive outside iCloud Drive. |
 
 ## Concurrent ZIP extraction
 
@@ -33,14 +42,16 @@ python3 -B Tools/check_zip_concurrency.py
 
 The test builds the C library in a temporary directory and calls `ng_unzip` directly. For each of Stored and Deflate, Python first verifies eight distinct 8 MiB payloads and their CRCs. Expect 8/8 serial and 16/16 parallel calls per method, with zero CRC failures and zero incorrect outputs. Each parallel round starts eight workers together and checks the extracted bytes against the original SHA-256 digests in separate directories.
 
-The test also covers mixed archives, cancellation during a write, path traversal, the extraction budget and invalid CRCs. It runs separately from the 33 Swift tests.
+The test also covers mixed archives, cancellation during a write, path traversal, the extraction budget and invalid CRCs. It runs separately from the 76 Swift tests.
 
 ## Scope
 
-These tests exercise the storage and rendering engines. Reopening uses a new store instance, sometimes with an empty index. The migration test reconstructs the version 4 catalog failure in a temporary database and verifies recovery through schema version 32. It covers one migration path.
+These tests exercise the storage and rendering engines. Reopening uses a new store instance, sometimes with an empty index. The migration test reconstructs the version 4 catalog failure in a temporary database and verifies recovery through schema version 33. The suite also checks upgrade and restore from v32.
 
 ## Check delivery on two iPads
 
 Use a disposable notebook in iCloud Drive and open the same file on both iPads. Add a distinct mark on each, then keep the pages open. After iCloud delivers both changes, each mark should appear exactly once on each device. Close and reopen the file to confirm the result. Use a new test page to check erasing one stroke while the other iPad moves it.
+
+To check page merging, start from a shared v16 notebook. Insert a page independently on each iPad and write a different label on each new page. After delivery, verify both labels and the same order on both devices. Move a page on one iPad while writing on it on the other. Reopen on both and confirm that the writing follows the page.
 
 Host tests exercise local storage. Network delivery time, the iPad interface, process termination and Apple Pencil input require separate checks.

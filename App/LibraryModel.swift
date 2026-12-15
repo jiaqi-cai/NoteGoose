@@ -300,6 +300,7 @@ final class LibraryModel: ObservableObject {
     @Published var unsaved = 0
     @Published private(set) var inkSaveFailed = false
     @Published private(set) var pendingFiles = Set<UUID>()
+    @Published private(set) var syncBlocked = Set<UUID>()
     @Published var share: ShareItem?
     private(set) var passageReader: SourceTextReader?
     private(set) var store: NotebookStore? {
@@ -308,6 +309,10 @@ final class LibraryModel: ObservableObject {
             // A canceled import can still return a partially committed report.
             guard let oldValue, oldValue !== store else { return }
             stopObservingInk()
+            publishRetry?.cancel()
+            publishRetry = nil
+            pendingFiles.removeAll()
+            syncBlocked.removeAll()
             resetPasswordSession()
             inboxImportTask?.cancel()
             inboxImportTask = nil
@@ -440,7 +445,6 @@ final class LibraryModel: ObservableObject {
         workspace.reconcile(with:Set(contents.entries.filter { !$0.trashed }.map(\.id)))
         incomingVersions = []
         store = next
-        pendingFiles.removeAll()
         Task.detached(priority:.utility) { next.purgeImportedOriginals() }
         passageReader = SourceTextReader(asset:{ next.asset($0) })
         catalog = contents; tabs = workspace; recentIDs = visits
@@ -1002,8 +1006,10 @@ final class LibraryModel: ObservableObject {
                 guard await readerViewport?.finishInlineText() != false,
                       await finishCurrentInput() else { return }
             }
-            if try await store.hasUnpublishedEdits(doc.id) { pendingFiles.insert(doc.id) }
-            else { pendingFiles.remove(doc.id) }
+            let unpublished = try await store.hasUnpublishedEdits(doc.id)
+            let blocked = try await store.syncBlockedReason(for:doc.id)
+            guard self.store === store else { return }
+            updateSyncStatus(doc.id,blocked:blocked,unpublished:unpublished,onOpen:true)
             permissions = rights
         } catch is CancellationError { return } catch { message = error.localizedDescription; return }
         unavailablePosition = nil
@@ -1090,6 +1096,12 @@ final class LibraryModel: ObservableObject {
         }
     }
 
+    private func notifyIncomingStructure(document:UUID,in store:NotebookStore) {
+        let event = WindowEdit(source:ObjectIdentifier(self),library:store.root,document:document,page:nil,geometry:true)
+        if self.store === store, active?.id == document { enqueueRefresh(event) }
+        Self.windowEdits.send(event)
+    }
+
     private var cloudPoll:Task<Void,Never>?
 
     private func stopObservingInk() {
@@ -1129,6 +1141,8 @@ final class LibraryModel: ObservableObject {
                     while !Task.isCancelled {
                         do { try await Task.sleep(for:.seconds(3)) } catch { return }
                         guard let self,self.externalToken == token else { return }
+                        // A provider event or an explicit retry can still resolve a blocked file.
+                        if self.syncBlocked.contains(id) { continue }
                         self.requestExternalInk()
                     }
                 }
@@ -1191,9 +1205,26 @@ final class LibraryModel: ObservableObject {
                 externalReadPending = false
                 // A provider can temporarily expose an incomplete package.
                 // Only an explicit save can acknowledge pending local edits.
-                if presentingScene?.activationState == .foregroundActive,
-                   let changed = try? await store.refreshExternalInk(before.id) {
+                guard presentingScene?.activationState == .foregroundActive else { continue }
+                do {
+                    let changed = try await store.refreshExternalInk(before.id)
+                    guard self.store === store else { continue }
                     notifyIncomingInk(changed,document:before.id,in:store)
+                    if let updated = try? await store.notebook(before.id), self.store === store, updated.pages != before.pages {
+                        notifyIncomingStructure(document:before.id,in:store)
+                    }
+                    // An empty refresh can mean there are unpublished local edits.
+                    // Only a cleared FileLink reason confirms that the block ended.
+                    if syncBlocked.contains(before.id) {
+                        let unpublished = try await store.hasUnpublishedEdits(before.id)
+                        let blocked = try await store.syncBlockedReason(for:before.id)
+                        guard self.store === store,active?.id == before.id else { continue }
+                        updateSyncStatus(before.id,blocked:blocked,unpublished:unpublished)
+                    }
+                } catch let blocked as SyncBlockedError {
+                    await recordSyncBlock(blocked,for:before.id,in:store)
+                } catch {
+                    // An incomplete transfer can be retried by the next provider event or poll.
                 }
                 continue
             }
@@ -1210,13 +1241,12 @@ final class LibraryModel: ObservableObject {
                 let updated = try await geometry ? store.notebook(before.id) : before
                 let undo = try await store.canUndo(before.id), redo = try await store.canRedo(before.id)
                 let unpublished = try await store.hasUnpublishedEdits(before.id)
+                let blocked = try await store.syncBlockedReason(for:before.id)
                 let sourcesChanged = geometry && Set(updated.pages.compactMap(updated.hash(for:))) != Set(before.pages.compactMap(before.hash(for:)))
                 let rights = try await sourcesChanged ? sourcePermissions(updated,store:store) : permissions
                 guard self.store === store,active?.id == before.id else { continue }
                 guard canRefreshPeer, active == before else { peerEvents.append(contentsOf:events); continue }
-                if unpublished != pendingFiles.contains(before.id) {
-                    if unpublished { pendingFiles.insert(before.id) } else { pendingFiles.remove(before.id) }
-                }
+                updateSyncStatus(before.id,blocked:blocked,unpublished:unpublished)
                 if canUndoEdit != undo { canUndoEdit = undo }
                 if canRedoEdit != redo { canRedoEdit = redo }
                 if geometry && before.pages != updated.pages {
@@ -1240,8 +1270,9 @@ final class LibraryModel: ObservableObject {
                 }
                 verifiedContent = version
             } catch {
+                guard self.store === store, active?.id == before.id else { continue }
                 message = String(localized: "读取另一窗口的编辑失败。")+error.localizedDescription
-                if events.contains(where:{ $0.geometry }),self.store === store,active?.id == before.id {
+                if events.contains(where:{ $0.geometry }) {
                     await leaveWorkspace()
                 }
             }
@@ -1446,16 +1477,43 @@ final class LibraryModel: ObservableObject {
     }
     private var publishRetry:Task<Void,Never>?
 
+    private func updateSyncStatus(_ id:UUID,blocked:String?,unpublished:Bool,onOpen:Bool = false) {
+        let wasBlocked = syncBlocked.contains(id)
+        if let blocked {
+            if !wasBlocked { syncBlocked.insert(id) }
+            if onOpen || (!wasBlocked && active?.id == id) { message = blocked }
+        } else if wasBlocked { syncBlocked.remove(id) }
+        let pending = unpublished && blocked == nil
+        if pending != pendingFiles.contains(id) {
+            if pending { pendingFiles.insert(id) } else { pendingFiles.remove(id) }
+        }
+        if pendingFiles.isEmpty { publishRetry?.cancel(); publishRetry = nil }
+    }
+
+    private func recordSyncBlock(_ error:SyncBlockedError,for id:UUID,in store:NotebookStore) async {
+        guard self.store === store else { return }
+        updateSyncStatus(id,blocked:error.reason,unpublished:true)
+        try? await store.markSyncBlocked(id,reason:error.reason)
+    }
+
     /// The SQLite commit is the save. File publication is a background sync:
     /// a slow or unavailable provider only keeps the document in this queue.
     private func publishFile(_ id: UUID, in store: NotebookStore) async {
+        guard self.store === store else { return }
         do {
+            let beforePages = (try? await store.notebook(id))?.pages
             let changed = try await store.saveWorkingFileReceivingInk(id)
-            notifyIncomingInk(changed,document:id,in:store)
-            if self.store === store, pendingFiles.contains(id) { pendingFiles.remove(id) }
-            if pendingFiles.isEmpty { publishRetry?.cancel(); publishRetry = nil }
-        } catch {
             guard self.store === store else { return }
+            notifyIncomingInk(changed,document:id,in:store)
+            if let beforePages, let afterPages = (try? await store.notebook(id))?.pages, self.store === store, beforePages != afterPages {
+                notifyIncomingStructure(document:id,in:store)
+            }
+            guard self.store === store else { return }
+            updateSyncStatus(id,blocked:nil,unpublished:false)
+        } catch let blocked as SyncBlockedError {
+            await recordSyncBlock(blocked,for:id,in:store)
+        } catch {
+            guard self.store === store, !syncBlocked.contains(id) else { return }
             pendingFiles.insert(id)
             schedulePublishRetry()
         }
@@ -1467,7 +1525,13 @@ final class LibraryModel: ObservableObject {
             while !Task.isCancelled {
                 do { try await Task.sleep(for:.seconds(15)) } catch { return }
                 guard let self, let store = self.store else { return }
-                for id in self.pendingFiles { await self.publishFile(id,in:store) }
+                // An earlier attempt can suspend while another window resolves or blocks a file.
+                let retry = self.pendingFiles
+                for id in retry where self.pendingFiles.contains(id) {
+                    guard self.store === store, !Task.isCancelled else { return }
+                    await self.publishFile(id,in:store)
+                }
+                guard self.store === store, !Task.isCancelled else { return }
                 if self.pendingFiles.isEmpty { self.publishRetry = nil; return }
             }
         }

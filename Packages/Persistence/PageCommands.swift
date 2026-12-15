@@ -159,6 +159,7 @@ extension NotebookStore {
             func remove(_ id: UUID) throws -> UUID {
                 guard pages.count > 1 else { throw NoteError.invalid("文档需要保留至少一页") }
                 let i = try index(id)
+                try recordStructureTombstone(document: current.id, page: pages[i])
                 try db.run("DELETE FROM strokes WHERE page=?", [.text(id.uuidString)])
                 try db.run("DELETE FROM pages WHERE id=? AND doc=?", [.text(id.uuidString),document])
                 pages.remove(at:i)
@@ -907,6 +908,17 @@ extension NotebookStore {
                 SELECT ?,id,revision,?,?,? FROM docs WHERE id=?
                 """, [identity,.text(name),.text(target.uuidString),.blob(try encoder.encode(op)),document])
             try linkOperation(requestID,on:focus,stroke:nil,time:time)
+            let movedTargets: Set<UUID>
+            switch command {
+            case let .move(id, _):
+                movedTargets = [id]
+            case let .movePages(ids, _):
+                movedTargets = Set(ids)
+            default:
+                movedTargets = []
+            }
+            try syncStructureAfterEdit(document: current.id, before: current, after: note,
+                                       movedTargets: movedTargets)
             return PageEditResult(notebook:note,focus:focus,canUndo:try canUndo(note.id),canRedo:try canRedo(note.id),selectedRefs:op.selection)
         }
     }
