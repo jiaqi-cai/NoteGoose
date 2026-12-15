@@ -124,7 +124,13 @@ extension NotebookStore {
             var note = try notebook(id)
             if let page,!note.pages.contains(where:{ $0.id == page }) { throw NoteError.invalid("封面页已移出笔记本") }
             guard note.coverPageID != page else { return }
+            let before = note
             note.coverPageID = page
+            var state = try ensureMergeState(for: id, note: before)
+            try bumpStructure(document: id)
+            state.clock = SyncVersionVector(try structureClock(for: id).values)
+            try state.noteMetadataChanges(from: before, to: note)
+            try saveMergeState(state, for: id)
             try db.run("UPDATE docs SET metadata=?,revision=revision+1 WHERE id=?",[.blob(try encoder.encode(note)),.text(id.uuidString)])
         case let .favorite(id,enabled):
             _ = try notebook(id)

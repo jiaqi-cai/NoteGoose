@@ -992,6 +992,47 @@ extension NotebookStore {
 }
 
 extension NotebookStore {
+    /// For a pre-clock checkpoint, recover only removals that actually ran.
+    /// The request can include locked strokes which the eraser skipped.
+    func removedInkFamilies(document: UUID, page: UUID, since revision: Int) throws -> Set<UUID> {
+        let rows = try db.query("""
+            SELECT detail FROM operations
+            WHERE doc=? AND target=? AND undoneBy IS NULL
+              AND command IN ('eraseStrokes','deleteInk','partialErase','deleteObjects')
+              AND (revision>? OR id IN (
+                  SELECT target FROM operations WHERE doc=? AND command='redo' AND revision>?
+              ))
+            """, [.text(document.uuidString), .text(page.uuidString), .int(Int64(revision)),
+                  .text(document.uuidString), .int(Int64(revision))]) { Database.data($0) }
+        var removed = Set<UUID>()
+        for data in rows {
+            guard let inverse = (try? decoder.decode(PageOperation.self, from: data))?.inverse else { continue }
+            switch inverse {
+            case .restoreStrokes(let target, let originals), .exchangeInk(let target, _, let originals):
+                guard target == page else { continue }
+                for item in originals {
+                    guard let mark = try? decoder.decode(Stroke.self, from: item.payload), mark.id == item.id else { continue }
+                    removed.insert(mark.fragmentOf ?? mark.id)
+                }
+            case .objects(let target, _, let originals, _) where target == page:
+                for case .ink(let mark) in originals { removed.insert(mark.fragmentOf ?? mark.id) }
+            default: break
+            }
+        }
+        // Undoing an add removes its exact ID. A later redo clears undoneBy.
+        let undone = try db.query("""
+            SELECT a.target,u.detail FROM operations a JOIN operations u ON u.id=a.undoneBy
+            WHERE a.doc=? AND a.command='addStroke' AND a.target=a.id AND u.doc=a.doc AND u.command='undo'
+              AND u.revision>? AND u.target=a.id
+            """, [.text(document.uuidString), .int(Int64(revision))]) {
+                (UUID(uuidString: String(cString: sqlite3_column_text($0, 0))), Database.data($0, 1))
+            }
+        for (id, data) in undone {
+            if let id, (try? decoder.decode(PageOperation.self, from: data))?.focus == page { removed.insert(id) }
+        }
+        return removed
+    }
+
     /// Objects removed by a local delete operation after the published
     /// checkpoint. Used to create tombstones when no object clock existed yet.
     func deletedObjects(document:UUID, page:UUID, since:Int) throws -> [LayerRef] {

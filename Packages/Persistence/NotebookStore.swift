@@ -5,7 +5,7 @@ import Foundation
 
 /// One finished stroke waiting for the database write. The file publication is
 /// separate so a slow provider never keeps later strokes outside SQLite.
-public struct PendingInk: Codable, Sendable {
+public struct PendingInk: Codable, Equatable, Sendable {
     public let page: NotePage
     public let stroke: Stroke
     public let document: UUID

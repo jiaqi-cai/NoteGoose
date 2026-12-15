@@ -4,17 +4,39 @@ import Foundation
 
 enum Value { case text(String), blob(Data), int(Int64), null }
 
+/// Only the save queue needs a machine-readable diagnosis. All other callers
+/// retain the existing NoteError and CocoaError interfaces.
+package struct InkDatabaseFailure: Error, Sendable {
+    package let code: Int32
+    package let requiresAttention: Bool
+
+    @TaskLocal package static var reporting = false
+
+    static func classify(_ code: Int32, preparing: Bool = false) -> Self? {
+        guard reporting else { return nil }
+        switch code & 0xff {
+        case SQLITE_CORRUPT, SQLITE_NOTADB, SQLITE_FORMAT, SQLITE_SCHEMA:
+            return Self(code: code, requiresAttention: true)
+        // These are fixed application statements. Missing tables and columns
+        // fail at prepare time, unlike a per-row RAISE or a busy database.
+        case SQLITE_ERROR where preparing: return Self(code: code, requiresAttention: true)
+        default: return Self(code: code, requiresAttention: false)
+        }
+    }
+}
+
 final class Database {
     private let db: OpaquePointer
     init(_ url: URL?, readOnly:Bool = false, create:Bool = true) throws {
         var handle: OpaquePointer?
         let access = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | (create ? SQLITE_OPEN_CREATE : 0)
-        guard sqlite3_open_v2(url?.path ?? ":memory:", &handle, access | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK,
-              let handle else {
+        let opened = sqlite3_open_v2(url?.path ?? ":memory:", &handle, access | SQLITE_OPEN_FULLMUTEX, nil)
+        guard opened == SQLITE_OK, let handle else {
             let reason = handle.map { String(cString: sqlite3_errmsg($0)) } ?? String(localized: "无法打开数据库")
             let space = handle.map { Self.outOfSpace(sqlite3_errcode($0),system:sqlite3_system_errno($0)) } ?? false
             sqlite3_close(handle)
             if space { throw CocoaError(.fileWriteOutOfSpace) }
+            if let failure = InkDatabaseFailure.classify(opened) { throw failure }
             throw NoteError.invalid(reason)
         }
         db = handle
@@ -30,17 +52,18 @@ final class Database {
     func limitReadSize(_ bytes:Int) {
         sqlite3_limit(db,SQLITE_LIMIT_LENGTH,Int32(bytes))
     }
-    private func check(_ result: Int32) throws {
+    private func check(_ result: Int32, preparing: Bool = false) throws {
         guard result != SQLITE_OK else { return }
         if Self.outOfSpace(result, system: sqlite3_system_errno(db)) {
             throw CocoaError(.fileWriteOutOfSpace)
         }
+        if let failure = InkDatabaseFailure.classify(result, preparing: preparing) { throw failure }
         throw NoteError.invalid(String(cString: sqlite3_errmsg(db)))
     }
 
     func query<T>(_ sql: String, _ values: [Value] = [], read: (OpaquePointer) throws -> T) throws -> [T] {
         var handle: OpaquePointer?
-        try check(sqlite3_prepare_v2(db, sql, -1, &handle, nil))
+        try check(sqlite3_prepare_v2(db, sql, -1, &handle, nil), preparing: true)
         guard let statement = handle else { throw NoteError.invalid("空的数据库命令") }
         defer { sqlite3_finalize(statement) }
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import Combine
 import Foundation
+import OSLog
 import Persistence
 
 /// Coalesce requests per notebook. A request made during an upload always
@@ -16,29 +17,68 @@ public final class InkPublicationQueue {
     typealias Receipt = NotebookStore.PublicationReceipt
     typealias Publish = @Sendable (UUID) async throws -> Receipt
     private let publish: Publish
+    private let retryPublication: Publish
+    private var explicitRetries = Set<UUID>()
     private let retryDelay: Duration
     private var running = [UUID: Task<Void, Never>]()
     private var retry = [UUID: Task<Void, Never>]()
     private var dirty = Set<UUID>()
     public let events = PassthroughSubject<Event, Never>()
     @Published public private(set) var pending = Set<UUID>()
+    @Published public private(set) var blockedReasons: [UUID: String] = [:]
+    private var scan: Task<Void, Never>?
+    private var changedDuringScan = Set<UUID>()
+    private static let log = Logger(subsystem: "io.github.jiaqi-cai.NoteGoose", category: "Publication")
+
+    public func updateBlock(_ id: UUID, reason: String?) {
+        if scan != nil { changedDuringScan.insert(id) }
+        if blockedReasons[id] != reason { blockedReasons[id] = reason }
+    }
 
     convenience init(store: NotebookStore) {
-        self.init { id in try await store.publishAndCheck(id) }
+        self.init(retryPublication: { id in try await store.publishAndCheck(id, retryBlocked: true) },
+                  publish: { id in try await store.publishAndCheck(id) })
     }
 
     /// Pending file updates outlive their journal rows. Inspect only local
     /// checkpoints here, including documents with no open editor.
     public func resumeUnpublished(in store: NotebookStore) {
-        Task { [weak self] in
-            guard let ids = try? await store.unpublishedWorkingDocuments() else { return }
-            for id in ids { self?.request(id) }
+        guard scan == nil else { return }
+        scan = Task { [weak self] in
+            while !Task.isCancelled && self != nil {
+                do {
+                    let checkpoints = try await store.publicationCheckpoints()
+                    guard let self else { return }
+                    // A publication or a newer read may have finished while
+                    // the startup snapshot was being loaded on the other actor.
+                    var reasons = checkpoints.blocked
+                    for id in self.changedDuringScan { reasons[id] = self.blockedReasons[id] }
+                    self.scan = nil
+                    self.blockedReasons = reasons
+                    for id in checkpoints.unpublished where !self.changedDuringScan.contains(id) {
+                        self.request(id)
+                    }
+                    self.changedDuringScan.removeAll()
+                    return
+                } catch is CancellationError { return }
+                catch {
+                    Self.log.error("Publication scan failed, retrying. Code=\((error as NSError).code)")
+                    do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                }
+            }
         }
     }
 
-    init(retryDelay: Duration = .seconds(15), publish: @escaping Publish) {
+    init(retryDelay: Duration = .seconds(15), retryPublication: Publish? = nil, publish: @escaping Publish) {
+        self.retryPublication = retryPublication ?? publish
         self.publish = publish
         self.retryDelay = retryDelay
+    }
+
+    /// Stronger than waking an ordinary retry on foreground/background.
+    public func retryBlocked(_ id: UUID) {
+        explicitRetries.insert(id)
+        request(id, immediately: true)
     }
 
     public func request(_ id: UUID, immediately: Bool = false) {
@@ -51,7 +91,8 @@ public final class InkPublicationQueue {
             repeat {
                 dirty.remove(id)
                 do {
-                    let receipt = try await publish(id)
+                    let attempt = explicitRetries.remove(id) != nil ? retryPublication : publish
+                    let receipt = try await attempt(id)
                     if !receipt.pages.isEmpty || receipt.structureChanged {
                         events.send(.received(document: id, pages: receipt.pages,
                                               structureChanged: receipt.structureChanged))
@@ -59,12 +100,15 @@ public final class InkPublicationQueue {
                     if dirty.contains(id) { continue }
                     if receipt.unpublished { scheduleRetry(id); return }
                     pending.remove(id)
+                    updateBlock(id, reason: nil)
                     events.send(.finished(document: id))
-                } catch is SyncBlockedError {
+                } catch let error as SyncBlockedError {
                     if dirty.contains(id) { continue }
                     pending.remove(id)
+                    updateBlock(id, reason: error.reason)
                     events.send(.blocked(document: id))
                 } catch {
+                    Self.log.error("File update failed, retrying. Code=\((error as NSError).code)")
                     scheduleRetry(id)
                     return
                 }

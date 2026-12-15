@@ -98,7 +98,7 @@ extension NotebookStore {
         let changed = Set(additions.keys)
         let structure = try Self.readStructure(manifest, in: file)
         var state = try ensureMergeState(for: id, note: note, persist: false)
-        if let other = structure?.state { state = state.merged(with: other) }
+        if let other = structure?.state { state = try state.mergingForPublication(with: other) }
         func apply() throws {
             guard try revision(id) == local, try !hasPending(for: id) else {
                 throw NoteError.invalid("文稿在打开期间改变，请重新打开")
@@ -142,7 +142,7 @@ extension NotebookStore {
             let retired = (binding.retired ?? []).filter { !live.contains($0.sha256) }
             try bind(id, at: url, writer: binding.writer, digest: remote.digest, revision: mergedRevision,
                      fileDocumentID: id, retired: retired.isEmpty ? nil : retired, external: true,
-                     inkClock: bindingClock(for: manifest, in: file))
+                     inkClock: bindingClock(for: manifest, in: file), metadata: manifest.document)
             return changed
         }
         // This append-only protocol is also used by non-iCloud providers. Keep

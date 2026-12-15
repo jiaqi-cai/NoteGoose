@@ -204,6 +204,9 @@ struct SyncDocumentState: Codable, Equatable {
     var clock: SyncVersionVector
     var pages: [String: SyncPageState]
     var tombstones: [String: StructureTombstone]
+    var metadata: DocumentMetadataClocks? = nil
+
+    var legacyTransferDot: SyncDot { SyncDot(replica: "!transfer:\(document.uuidString)", seq: 1) }
 
     init(document: UUID, clock: SyncVersionVector = SyncVersionVector(),
          pages: [String: SyncPageState] = [:], tombstones: [String: StructureTombstone] = [:]) {
@@ -219,8 +222,42 @@ struct SyncDocumentState: Codable, Equatable {
         for (key, page) in other.pages {
             result.pages[key] = result.pages[key]?.merged(with: page) ?? page
         }
-        for (key, tombstone) in other.tombstones { result.tombstones[key] = tombstone }
+        for (key, tombstone) in other.tombstones {
+            if let current = result.tombstones[key], current.precedes(tombstone) == false { continue }
+            result.tombstones[key] = tombstone
+        }
+        result.metadata = DocumentMetadataClocks.join(metadata, other.metadata)
         return result
+    }
+
+    func mergingForPublication(with other: SyncDocumentState) throws -> SyncDocumentState {
+        guard document == other.document else { throw SyncBlockedError("页面同步历史所属文稿不一致") }
+        // A synthetic baseline cannot establish concurrency with a real
+        // deletion. An observed deletion, on the other hand, wins normally.
+        let repaired = legacyTransferDot
+        if clock.contains(repaired) || other.clock.contains(repaired) {
+            for (key, page) in pages {
+                guard let peer = other.pages[key] else { continue }
+                if page.hasDeleteHistory && !page.visibility.context.contains(repaired) &&
+                    peer.visibility.candidates.contains(where: { $0.dot == repaired }) ||
+                    peer.hasDeleteHistory && !peer.visibility.context.contains(repaired) &&
+                    page.visibility.candidates.contains(where: { $0.dot == repaired }) {
+                    throw SyncBlockedError("旧版搬页记录与删除历史冲突，已保留两端文稿")
+                }
+            }
+        }
+        for (key, incoming) in other.tombstones {
+            guard let current = tombstones[key], current != incoming else { continue }
+            // Two independent deletions can have different recovery payloads.
+            // v16 stores just one copy per page. Keep both original branches
+            // intact until a choice can be made without discarding resources.
+            if !current.deletedAtClock.isLater(than: incoming.deletedAtClock),
+               !incoming.deletedAtClock.isLater(than: current.deletedAtClock),
+               current.recovery != incoming.recovery || Set(current.resources) != Set(incoming.resources) {
+                throw SyncBlockedError("同一页的删除恢复记录存在冲突，已保留两端文稿")
+            }
+        }
+        return merged(with: other)
     }
 
     var validationProblems: [String] {
@@ -233,5 +270,27 @@ struct SyncDocumentState: Codable, Equatable {
             problems.append("incomplete-page:\(key)")
         }
         return problems
+    }
+}
+
+private extension StructureClock {
+    func isLater(than other: StructureClock) -> Bool {
+        other.values.allSatisfy { self[$0.key] >= $0.value } &&
+            values.contains { $0.value > other[$0.key] }
+    }
+}
+
+private extension StructureTombstone {
+    // Lexicographic vector order extends causal order. Use local revision
+    // only to break a tie between equivalent recovery copies.
+    func precedes(_ other: StructureTombstone) -> Bool {
+        let replicas = Set(deletedAtClock.values.keys).union(other.deletedAtClock.values.keys)
+        for replica in replicas.sorted() {
+            let a = deletedAtClock[replica], b = other.deletedAtClock[replica]
+            if a != b { return a < b }
+        }
+        if deletedAtRevision != other.deletedAtRevision { return deletedAtRevision < other.deletedAtRevision }
+        if order != other.order { return order < other.order }
+        return contentHash < other.contentHash
     }
 }

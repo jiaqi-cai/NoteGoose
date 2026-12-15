@@ -8,6 +8,7 @@ import PDFEngine
 import Persistence
 import ImageEngine
 import InkGeometry
+import InkSaving
 
 struct ReaderSceneCallbacks: ViewModifier {
     let viewport: ViewportHandle
@@ -50,5 +51,48 @@ private struct StorageWarning: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
         .accessibilityElement(children: .combine)
         .allowsHitTesting(false)
+    }
+}
+
+extension SaveStatus {
+    func label(saved count: Int) -> String {
+        switch self {
+        case .storageFull: String(localized: "存储空间不足，清理后会自动保存")
+        case .memoryOnly: String(localized: "部分笔迹仅在内存中，请保持 App 打开")
+        case .syncBlocked: String(localized: "此笔记的同步已暂停")
+        case .journaled: String(localized: "本机日志待处理，正在重试")
+        case .quarantined(let n): n == 1 ? String(localized: "资料库有 1 笔待恢复") : String(localized: "资料库有 \(n) 笔待恢复")
+        case .unsaved(let n): String(localized: "正在保存 \(n) 笔")
+        case .pendingSync: String(localized: "已保存到本机，正在同步")
+        case .saved: String(localized: "已保存 \(count) 笔")
+        }
+    }
+}
+
+/// No presentation on a timer or an error. Keep the detail host mounted
+/// during retry so a successful retry won't close an open share sheet.
+struct SaveStatusButton: View {
+    @ObservedObject var library: LibraryModel
+    let document: UUID
+    @State private var showing = false
+
+    var body: some View {
+        let status = library.saveStatus(for: document)
+        ZStack {
+            if status.needsAttention {
+                Button { showing = true } label: {
+                    Label(status == .storageFull ? String(localized: "保存与同步") : status.label(saved: 0),
+                          systemImage: status == .syncBlocked ? "icloud.slash" : "exclamationmark.triangle")
+                        .font(.footnote.weight(.medium)).multilineTextAlignment(.center)
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .background(.regularMaterial, in: Capsule())
+                        .frame(minHeight: 44)
+                }
+                .buttonStyle(.plain).accessibilityIdentifier("save-attention")
+            } else {
+                Color.clear.frame(width: 0, height: 0)
+            }
+        }
+        .sheet(isPresented: $showing) { SaveStatusPanel(library: library, document: document) }
     }
 }

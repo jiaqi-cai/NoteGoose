@@ -71,7 +71,9 @@ extension LibraryModel {
         unsaved = 0
         inkStorageFull = false
         pendingFiles.removeAll()
-        syncBlocked.removeAll()
+        blockedReasons.removeAll()
+        inkHealth = .healthy
+        quarantinedInk = 0
         guard let queue = inkSession?.queue else { return }
         queue.$unsaved.removeDuplicates().sink { [weak self] count in
             self?.unsaved = count
@@ -83,12 +85,14 @@ extension LibraryModel {
         queue.files.$pending.removeDuplicates().sink { [weak self] documents in
             self?.pendingFiles = documents
         }.store(in: &inkSubscriptions)
-        queue.files.events.sink { [weak self] event in
-            switch event {
-            case .blocked(let document): self?.syncBlocked.insert(document)
-            case .finished(let document): self?.syncBlocked.remove(document)
-            case .received: break
-            }
+        queue.files.$blockedReasons.removeDuplicates().sink { [weak self] reasons in
+            self?.blockedReasons = reasons
+        }.store(in: &inkSubscriptions)
+        queue.$health.removeDuplicates().sink { [weak self] health in
+            self?.inkHealth = health
+        }.store(in: &inkSubscriptions)
+        queue.$quarantinedCount.removeDuplicates().sink { [weak self] count in
+            self?.quarantinedInk = count
         }.store(in: &inkSubscriptions)
         queue.committed.sink { [weak self] change in
             guard let self, let id = self.active?.id else { return }
@@ -116,15 +120,20 @@ extension LibraryModel {
     }
 
     func updateSyncStatus(_ id: UUID, blocked: String?, unpublished: Bool) {
-        if blocked != nil {
-            if !syncBlocked.contains(id) { syncBlocked.insert(id) }
-        } else {
-            if syncBlocked.contains(id) { syncBlocked.remove(id) }
-            if unpublished && !pendingFiles.contains(id) { inkSession?.queue.files.request(id) }
-        }
+        inkSession?.queue.files.updateBlock(id, reason: blocked)
+        if blocked == nil && unpublished && !pendingFiles.contains(id) { inkSession?.queue.files.request(id) }
     }
 
     func retryWorkingFile(_ id: UUID) async {
-        inkSession?.queue.files.request(id, immediately: true)
+        inkSession?.queue.files.retryBlocked(id)
+    }
+}
+
+extension LibraryModel {
+    func saveStatus(for id: UUID?) -> SaveStatus {
+        SaveStatus(storageFull: inkStorageFull, health: inkHealth,
+                   blocked: id.map { blockedReasons[$0] != nil } ?? !blockedReasons.isEmpty,
+                   quarantined: quarantinedInk, unsaved: unsaved,
+                   publishing: id.map(pendingFiles.contains) ?? !pendingFiles.isEmpty)
     }
 }

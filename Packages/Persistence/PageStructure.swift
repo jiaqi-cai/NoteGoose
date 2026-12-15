@@ -66,6 +66,83 @@ struct PageStructureArchive: Codable, Equatable {
     var pages: [StructurePageEntry]
     var tombstones: [StructureTombstone]
     var state: SyncDocumentState? = nil
+
+    func repairingLegacyTransfers() throws -> Self {
+        guard let state else { return self }
+        guard state.document == document, pages.allSatisfy({ $0.id == $0.page.id }) else {
+            throw SyncBlockedError("页面描述与同步历史不一致，已保留原文稿")
+        }
+        let recovered = try state.repairingLegacyTransfers(visible: pages.map(\.page)) { index in
+            let entry = pages[index]
+            guard !tombstones.contains(where: { $0.pageID == entry.id }) else {
+                throw SyncBlockedError("可见页面缺少同步记录且存在删除历史，已保留原文稿")
+            }
+            return entry.contentHash
+        }
+        guard let recovered else { return self }
+        var result = self
+        result.state = recovered
+        result.clock = StructureClock(recovered.clock.values)
+        for i in pages.indices where state.pages[pages[i].id.uuidString] == nil {
+            if let order = recovered.pages[pages[i].id.uuidString]?.order.display {
+                result.pages[i].order = order.canonical
+                result.pages[i].clock = result.clock
+            }
+        }
+        return result
+    }
+}
+
+extension SyncDocumentState {
+    // Older transfers added visible, fully populated pages without adding
+    // a register in the receiving notebook. Only fill an actual gap between
+    // unambiguous anchors. Never convert a known deletion into an insertion.
+    fileprivate func repairingLegacyTransfers(visible: [NotePage], hash: (Int) throws -> String) throws -> Self? {
+        let blocked = SyncBlockedError("可见页面与同步历史不一致，已保留原文稿")
+        var missing = [Int]()
+        var previous: SyncOrderKey?
+        for (index, page) in visible.enumerated() {
+            let key = page.id.uuidString
+            guard let record = pages[key] else {
+                guard tombstones[key] == nil else { throw blocked }
+                missing.append(index)
+                continue
+            }
+            guard record.isLive, let order = record.order.display,
+                  let last = order.fraction.last, last != 0,
+                  order.fraction.allSatisfy({ (0...9).contains($0) }),
+                  previous.map({ $0 < order }) ?? true else { throw blocked }
+            previous = order
+        }
+        guard !missing.isEmpty else { return nil }
+        guard previous != nil, Set(visible.map(\.id)).count == visible.count,
+              pages.values.filter(\.isLive).count == visible.count - missing.count else { throw blocked }
+
+        // The same old package must acquire the same causal identity on
+        // every device. Later edits and deletes will observe this baseline.
+        var result = self
+        let dot = legacyTransferDot
+        guard clock[dot.replica] <= dot.seq else { throw blocked }
+        result.clock[dot.replica] = dot.seq
+        let context = SyncVersionVector([dot.replica: dot.seq])
+        for index in missing {
+            let page = visible[index], key = page.id.uuidString
+            let left = index > 0 ? result.pages[visible[index-1].id.uuidString]?.order.display : nil
+            let right = visible.dropFirst(index+1).lazy.compactMap { pages[$0.id.uuidString]?.order.display }.first
+            let order = SyncOrderKey.between(left, right, id: "\(dot.replica):\(key)")
+            let content = try hash(index)
+            guard left.map({ $0 < order }) ?? true, right.map({ order < $0 }) ?? true,
+                  NativePackage.validHash(content) else { throw blocked }
+            var record = SyncPageState()
+            record.visibility.write(.live, dot: dot, context: context)
+            record.geometry.write(page, dot: dot, context: context)
+            record.content.write(content, dot: dot, context: context)
+            record.receivedContent.write(content, dot: dot, context: context)
+            record.order.write(order, dot: dot, context: context)
+            result.pages[key] = record
+        }
+        return result
+    }
 }
 
 struct PendingSnapshot: Codable, Equatable {
@@ -243,10 +320,25 @@ extension NotebookStore {
     }
 
     func ensureMergeState(for document: UUID, note: Notebook? = nil, advanceClock: Bool = true,
-                          persist: Bool = true) throws -> SyncDocumentState {
-        if let existing = try loadMergeState(for: document) { return existing }
+                          persist: Bool = true, removedHashes: [UUID: String] = [:]) throws -> SyncDocumentState {
         let resolvedNote: Notebook
         if let note { resolvedNote = note } else { resolvedNote = try notebook(document) }
+        func originalHash(_ page: NotePage) throws -> String {
+            // When the first edit deletes a legacy page, its objects have
+            // already cascaded away. Use the snapshot taken before removal.
+            if let hash = removedHashes[page.id] { return hash }
+            return try structureContentHash(committedPage(page))
+        }
+        if let existing = try loadMergeState(for: document) {
+            let repaired = try existing.repairingLegacyTransfers(visible: resolvedNote.pages) { index in
+                try originalHash(resolvedNote.pages[index])
+            }
+            guard let repaired else { return existing }
+            // Edit paths have already advanced the SQL clock. They join
+            // that clock below before saving the updated state themselves.
+            if persist && advanceClock { try saveMergeState(repaired, for: document) }
+            return repaired
+        }
         let replica = try structureReplica(for: document) ?? UUID().uuidString
         var clock = SyncVersionVector(try structureClock(for: document).values)
         var state = SyncDocumentState(document: document)
@@ -258,8 +350,7 @@ extension NotebookStore {
                 seq = max(1, clock[replica])
             }
             let dot = SyncDot(replica: replica, seq: seq)
-            let content = try committedPage(page)
-            let hash = try structureContentHash(content)
+            let hash = try originalHash(page)
             let context = SyncVersionVector(clock.values)
             var record = SyncPageState()
             record.visibility.write(.live, dot: dot, context: context)
@@ -311,6 +402,14 @@ extension NotebookStore {
                                   idPrefix: String, movedTargets: Set<UUID>) -> [String: SyncOrderKey] {
         let beforeIDs = before.pages.map(\.id.uuidString)
         let afterIDs = after.pages.map(\.id.uuidString)
+        // Identical sequences have every ID in their LCS. Reuse the exact
+        // keys only if all IDs are distinct and already have an order.
+        if movedTargets.isEmpty, beforeIDs == afterIDs {
+            var existing = [String: SyncOrderKey]()
+            existing.reserveCapacity(afterIDs.count)
+            for key in afterIDs { existing[key] = state.pages[key]?.order.display }
+            if existing.count == afterIDs.count { return existing }
+        }
         let beforeCommon = beforeIDs.filter { afterIDs.contains($0) }
         let afterCommon = afterIDs.filter { beforeIDs.contains($0) }
         let stable = Self.lcs(beforeCommon, afterCommon)
@@ -347,13 +446,22 @@ extension NotebookStore {
 
     private func updateMergeStateAfterEdit(document: UUID, before: Notebook, after: Notebook,
                                           movedTargets: Set<UUID>) throws {
-        var state = try ensureMergeState(for: document, note: before, advanceClock: false)
         let clock = try structureClock(for: document)
+        let tombstoneData = try db.query("SELECT tombstones FROM doc_sync WHERE doc=?",
+                                         [.text(document.uuidString)],
+                                         read: { Database.data($0) }).first ?? Data()
+        let tombstones = tombstoneData.isEmpty ? [] : try decoder.decode([StructureTombstone].self, from: tombstoneData)
+        var removedHashes = [UUID: String]()
+        for tombstone in tombstones where tombstone.deletedAtClock == clock {
+            removedHashes[tombstone.pageID] = tombstone.contentHash
+        }
+        var state = try ensureMergeState(for: document, note: before, advanceClock: false, removedHashes: removedHashes)
         let replica = try structureReplica(for: document) ?? ""
         let seq = clock[replica]
         let dot = SyncDot(replica: replica, seq: seq)
-        let context = SyncVersionVector(clock.values)
+        let context = SyncVersionVector.joined(state.clock, SyncVersionVector(clock.values))
         state.clock = context
+        try state.noteMetadataChanges(from: before, to: after)
         let orderKeys = orderKeysForEdit(before: before, after: after, state: state,
                                          idPrefix: "\(replica)#\(seq)", movedTargets: movedTargets)
         let beforeIDs = Set(before.pages.map(\.id.uuidString))
@@ -397,22 +505,16 @@ extension NotebookStore {
             record.visibility.write(.deleted, dot: dot, context: context)
             state.pages[key] = record
         }
-        let tombstoneData = try db.query("SELECT tombstones FROM doc_sync WHERE doc=?",
-                                         [.text(document.uuidString)],
-                                         read: { Database.data($0) }).first ?? Data()
-        if !tombstoneData.isEmpty {
-            let tombstones = try decoder.decode([StructureTombstone].self, from: tombstoneData)
-            for tombstone in tombstones { state.tombstones[tombstone.pageID.uuidString] = tombstone }
-        }
+        for tombstone in tombstones { state.tombstones[tombstone.pageID.uuidString] = tombstone }
         try saveMergeState(state, for: document)
     }
 
-    private func updateMergeStateStroke(document: UUID, page: NotePage) throws {
-        var state = try ensureMergeState(for: document, advanceClock: false)
+    private func updateMergeStateStroke(document: UUID, page: NotePage, in note: Notebook) throws {
+        var state = try ensureMergeState(for: document, note: note, advanceClock: false)
         let clock = try structureClock(for: document)
         let replica = try structureReplica(for: document) ?? ""
         let dot = SyncDot(replica: replica, seq: clock[replica])
-        let context = SyncVersionVector(clock.values)
+        let context = SyncVersionVector.joined(state.clock, SyncVersionVector(clock.values))
         state.clock = context
         let key = page.id.uuidString
         let hash = try structureContentHash(try committedPage(page))
@@ -421,10 +523,7 @@ extension NotebookStore {
         record.content.write(hash, dot: dot, context: context)
         record.receivedContent.write(hash, dot: dot, context: context)
         if record.geometry.display == nil { record.geometry.write(page, dot: dot, context: context) }
-        if record.order.display == nil {
-            let index = (try notebook(document).pages.firstIndex { $0.id == page.id }) ?? 0
-            record.order.write(initialOrderKey(index), dot: dot, context: context)
-        }
+        guard record.order.display != nil else { throw SyncBlockedError("页面缺少可靠的排序记录，已保留原文稿") }
         state.pages[key] = record
         try saveMergeState(state, for: document)
     }
@@ -509,25 +608,24 @@ extension NotebookStore {
                                    pages: [CommittedPage], audio: [DocumentAudio], cues: [AudioCue],
                                    reusing base: PageStructureArchive? = nil,
                                    allowLegacyLocalOrder: Bool = false) throws -> PageStructureArchive {
+        var state = state
+        if allowLegacyLocalOrder {
+            let repaired = try state.repairingLegacyTransfers(visible: note.pages) { index in
+                guard pages.count == note.pages.count, note.pages[index] == pages[index].page else {
+                    throw SyncBlockedError("无法验证旧版搬页的内容，已保留原文稿")
+                }
+                return try structureContentHash(pages[index])
+            }
+            if let repaired { state = repaired }
+        }
         let clock = StructureClock(state.clock.values)
         var entries = [UUID: StructurePageEntry]()
         for entry in base?.pages ?? [] { entries[entry.id] = entry }
         let clips = Dictionary(uniqueKeysWithValues: audio.map { ($0.id, $0.resource.hash) })
         let pageCues = Dictionary(grouping: cues, by: \.page)
-        for (index, content) in pages.enumerated() {
+        for content in pages {
             let page = content.page
-            let order: String
-            if let key = state.pages[page.id.uuidString]?.order.display {
-                order = key.canonical
-            } else {
-                // Older page transfers could omit a new page's order on the
-                // receiving notebook. Only a complete local snapshot can
-                // supply the same positional fallback as projectStructureRows.
-                guard allowLegacyLocalOrder, pages.count == note.pages.count, note.pages[index] == page else {
-                    throw NativePackage.invalid
-                }
-                order = structureOrderString(index)
-            }
+            guard let order = state.pages[page.id.uuidString]?.order.display?.canonical else { throw NativePackage.invalid }
             var resources = Set(content.images.map { StructureResource(kind: "image", hash: $0.resource.hash) })
             if let hash = page.assetHash ?? note.hash(for: page) {
                 resources.insert(StructureResource(kind: "pdf", hash: hash))
@@ -571,6 +669,7 @@ extension NotebookStore {
     /// Install the structure state carried by a v16 package into the rows
     /// created for the imported document. Caller owns the SQLite transaction.
     func installStructureArchive(_ archive: PageStructureArchive, for document: UUID) throws {
+        let archive = try archive.repairingLegacyTransfers()
         try ensureStructureRows(document: document, pages: archive.pages.map(\.id))
         try db.run("UPDATE doc_sync SET clock=?,tombstones=? WHERE doc=?",
                    [.blob(try encoder.encode(archive.clock)),
@@ -624,7 +723,7 @@ extension NotebookStore {
                       .blob(try structureEncoder.encode(pageValue)),
                       .blob(Data(structureOrderString(note.pages.firstIndex(where: { $0.id == page }) ?? 0).utf8)),
                       .text(page.uuidString)])
-            try updateMergeStateStroke(document: document, page: pageValue)
+            try updateMergeStateStroke(document: document, page: pageValue, in: note)
         }
     }
 
@@ -646,7 +745,14 @@ extension NotebookStore {
         let hash = try structureContentHash(content)
         let resources = try structureResources(for: page, content: content, document: document)
         let order = String(format: "%08d", note.pages.firstIndex(where: { $0.id == page.id }) ?? 0)
-        let clock = try structureClock(for: document)
+        // The snapshot precedes the cascade, but the causal event is this
+        // deletion. syncStructureAfterEdit consumes one tick in this same
+        // transaction, shared by all pages of a multi-page delete.
+        var clock = try structureClock(for: document)
+        guard let replica = try structureReplica(for: document), clock[replica] < Int.max else {
+            throw NativePackage.invalid
+        }
+        clock.bump(replica)
         let revision = try self.revision(document)
         let data = try db.query("SELECT tombstones FROM doc_sync WHERE doc=?",
                                 [.text(document.uuidString)],
@@ -669,7 +775,7 @@ extension NotebookStore {
                                 movedTargets: Set<UUID> = []) throws {
         try ensureStructureRows(document: document, pages: after.pages.map(\.id))
         let orderChanged = before.pages.map(\.id) != after.pages.map(\.id)
-        var changed = orderChanged
+        var changed = orderChanged || before.contents != after.contents || before.coverPageID != after.coverPageID
         var rows = [(UUID, NotePage, Data, Data, Data)]()
         for (index, page) in after.pages.enumerated() {
             let content = try committedPage(page)

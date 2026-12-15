@@ -538,3 +538,166 @@ final class PageStructureRealMergeTests: XCTestCase {
         try NotebookFilePackage.verifyObjects(published, in: c.one)
     }
 }
+
+extension PageStructureRealMergeTests {
+    /// Start with shared page history and a stroke. A brand-new blank package
+    /// without history only exercises the legacy upgrade path.
+    private func sharedV16() async throws -> (URL, NotebookStore, NotebookStore, Notebook, URL, URL) {
+        let root = try NativePackage.directory()
+        let first = root.appendingPathComponent("One/com~apple~CloudDocs")
+        let second = root.appendingPathComponent("Two/com~apple~CloudDocs")
+        for folder in [first, second] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
+        let a = try NotebookStore(root: root.appendingPathComponent("A"))
+        let blank = try await a.createBlank(title: "Shared")
+        let note = try await a.edit(blank, .insert(relativeTo: blank.pages[0].id, side: .after, template: .blank)).notebook
+        let one = try await a.createWorkingFile(note.id, in: first, external: true)
+        try await a.append(mark(10), to: note.pages[0].id)
+        try await a.saveWorkingFile(note.id)
+        XCTAssertNotNil(try NotebookFilePackage.read(one).manifest.pageStructure)
+        let two = second.appendingPathComponent(one.lastPathComponent)
+        try copyFile(one, two)
+        let b = try NotebookStore(root: root.appendingPathComponent("B"))
+        _ = try await b.openWorkingFile(two, external: true) { _ in [] }
+        return (root, a, b, note, one, two)
+    }
+
+    private func outline(_ title: String, on page: UUID) -> NotebookContents {
+        NotebookContents(headings: [NotebookHeading(title: title, depth: 0, pageID: page)], sources: [])
+    }
+
+    func testCoverAndOutlineSurvivePassiveRefreshAndOldDelivery() async throws {
+        let (root, a, b, book, one, two) = try await sharedV16()
+        defer { try? fm.removeItem(at: root) }
+        let id = book.id, page = book.pages[1].id
+        let old = root.appendingPathComponent("Baseline.notegoose")
+        try copyFile(one, old)
+        let headings = outline("Updated", on: page)
+        _ = try await a.edit(book, .editContents(page: page, before: nil, after: headings))
+        try await a.perform(.setCover(id, page: page))
+        try await a.saveWorkingFile(id)
+        for incoming in [one, old] {
+            try copyFile(incoming, two)
+            _ = try await b.refreshExternalInk(id)
+            let local = try await b.notebook(id)
+            let file = try NotebookFilePackage.read(two)
+            XCTAssertEqual(local.contents, headings)
+            XCTAssertEqual(local.coverPageID, page)
+            XCTAssertEqual(file.manifest.document, local)
+        }
+        try copyFile(two, one)
+        _ = try await a.refreshExternalInk(id)
+        let cold = try NotebookStore(root: root.appendingPathComponent("Cold"))
+        let reopened = try await cold.openWorkingFile(one) { _ in [] }
+        XCTAssertEqual(reopened.coverPageID, page)
+        XCTAssertEqual(reopened.contents, headings)
+    }
+
+    func testIndependentCoverAndOutlineConvergeWhileConcurrentOutlinesPause() async throws {
+        let (root, a, b, book, one, two) = try await sharedV16()
+        defer { try? fm.removeItem(at: root) }
+        let id = book.id, page = book.pages[1].id
+        let first = outline("First", on: page)
+        try await a.perform(.setCover(id, page: page))
+        _ = try await b.edit(book, .editContents(page: page, before: nil, after: first))
+        try await a.saveWorkingFile(id)
+        try await b.saveWorkingFile(id)
+        try copyFile(one, two)
+        _ = try await b.refreshExternalInk(id)
+        let merged = try await b.notebook(id)
+        XCTAssertEqual(merged.coverPageID, page)
+        XCTAssertEqual(merged.contents, first)
+        try copyFile(two, one)
+        _ = try await a.refreshExternalInk(id)
+        let left = try await a.notebook(id)
+        XCTAssertEqual(left, merged)
+        guard left.contents == first, merged.contents == first else { return }
+        let x = outline("A", on: page), y = outline("B", on: page)
+        _ = try await a.edit(left, .editContents(page: page, before: first, after: x))
+        _ = try await b.edit(merged, .editContents(page: page, before: first, after: y))
+        try await a.saveWorkingFile(id)
+        try await b.saveWorkingFile(id)
+        try copyFile(two, one)
+        let digest = try NotebookFilePackage.verifiedDigest(one)
+        do {
+            _ = try await a.refreshExternalInk(id)
+            XCTFail("Concurrent headings must not overwrite each other")
+        } catch is SyncBlockedError {}
+        let own = try await a.notebook(id)
+        XCTAssertEqual(own.contents, x)
+        XCTAssertEqual(try NotebookFilePackage.verifiedDigest(one), digest)
+        XCTAssertEqual(try NotebookFilePackage.read(one).manifest.document.contents, y)
+    }
+
+    func testUnclockedOutlineMustMatchTheVerifiedOriginalInEitherOrder() async throws {
+        let (root, _, _, original, _, _) = try await sharedV16()
+        defer { try? fm.removeItem(at: root) }
+        let p = original.pages[0].id
+        var base = original, modern = original, unclocked = original
+        var old = outline("Baseline", on: p)
+        old.sources = ["pdf2", "pdf1"]
+        old.sourcePages = ["pdf1": [2, 1]]
+        base.contents = old
+        modern.contents = outline("New", on: p)
+        unclocked.contents = outline("Legacy change", on: p)
+        var written = SyncDocumentState(document: base.id, clock: .init(["a": 2]))
+        try written.noteMetadataChanges(from: base, to: modern)
+        let legacy = SyncDocumentState(document: base.id, clock: .init(["a": 1]))
+        for reversed in [false, true] {
+            func merge(_ older: Notebook) throws -> DocumentMetadata {
+                try DocumentMetadata.reconcile(local: reversed ? older : modern, remote: reversed ? modern : older,
+                    peer: nil, localState: reversed ? legacy : written, remoteState: reversed ? written : legacy,
+                    peerState: nil, base: DocumentMetadata(base), diskUnchanged: false, localUnchanged: false)
+            }
+            base.contents?.sources = ["pdf1", "pdf2"]
+            base.contents?.sourcePages = ["pdf1": [1, 2]]
+            XCTAssertEqual(try merge(base).outline, modern.contents)
+            XCTAssertThrowsError(try merge(unclocked)) { XCTAssertTrue($0 is SyncBlockedError) }
+        }
+    }
+
+    func testSingleRotationDoesNotConsumeConcurrentInkFromEarlierCoordinates() async throws {
+        let (root, a, b, book, one, two) = try await sharedV16()
+        defer { try? fm.removeItem(at: root) }
+        let id = book.id, p = book.pages[0].id
+        _ = try await a.edit(book, .rotatePage(page: p, clockwise: true))
+        try await a.saveWorkingFile(id)
+        let rotated = try await a.snapshot(id)
+        try await b.append(mark(45), to: p)
+        try await b.saveWorkingFile(id)
+        try copyFile(two, one)
+        let digest = try NotebookFilePackage.verifiedDigest(one)
+        do {
+            _ = try await a.refreshExternalInk(id)
+            XCTFail("Rotation did not observe the new stroke")
+        } catch is SyncBlockedError {}
+        let result = try await a.snapshot(id)
+        XCTAssertEqual(result.pages, rotated.pages)
+        XCTAssertEqual(try NotebookFilePackage.verifiedDigest(one), digest)
+        let cold = try NotebookStore(root: root.appendingPathComponent("Cold"))
+        let read = try await cold.openWorkingFile(one) { _ in [] }
+        let snapshot = try await cold.snapshot(read.id)
+        XCTAssertEqual(snapshot.pages.first?.strokes.count, 2)
+    }
+
+    func testExistingV16AcceptsSingleWriterBookmarkThenRotation() async throws {
+        let (root, a, b, book, one, two) = try await sharedV16()
+        defer { try? fm.removeItem(at: root) }
+        let id = book.id, p = book.pages[0].id
+        let mark = ReadingBookmark(title: "Start", point: Point(40, 40), alignment: Point(0.5, 0.5), zoom: 1)
+        var doc = book
+        for command in [PageCommand.updateBookmark(page: p, before: nil, after: mark),
+                        .rotatePage(page: p, clockwise: true)] {
+            doc = try await a.edit(doc, command).notebook
+            try await a.saveWorkingFile(id)
+            XCTAssertEqual(try NotebookFilePackage.read(one).manifest.document, doc)
+            try copyFile(one, two)
+            _ = try await b.refreshExternalInk(id)
+            let received = try await b.snapshot(id)
+            let expected = try await a.snapshot(id)
+            XCTAssertEqual(received.document, doc)
+            XCTAssertEqual(received.pages, expected.pages)
+            let blocked = try await b.syncBlockedReason(for: id)
+            XCTAssertNil(blocked)
+        }
+    }
+}

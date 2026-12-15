@@ -199,7 +199,7 @@ struct NotebookHome: View {
     }
 }
 
-private struct PDFPasswordPanel: View {
+struct PDFPasswordPanel: View {
     let request: PDFPasswordRequest
     let session: PDFPasswordSession
     let finish: (Bool)->Void

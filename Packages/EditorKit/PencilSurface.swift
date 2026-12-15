@@ -150,9 +150,14 @@ final class PencilSurface: UIView {
         lasso.isHidden = true
         addSubview(lasso)
         lasso.selectionChanged = { [weak self] count in
-            self?.onSelectionChange()
-            let inkOnly = self?.lasso.selected.allSatisfy { $0.kind == .ink } == true
-            self?.accessibilityValue = count > 0 ? String(localized: "已选择 ") + String(count) + (inkOnly ? String(localized: " 笔") : String(localized: " 项")) : nil
+            guard let self else { return }
+            onSelectionChange()
+            guard count > 0 else { accessibilityValue = nil; return }
+            if lasso.selected.allSatisfy({ $0.kind == .ink }) {
+                accessibilityValue = count == 1 ? String(localized: "已选择 1 笔") : String(localized: "已选择 \(count) 笔")
+            } else {
+                accessibilityValue = count == 1 ? String(localized: "已选择 1 项") : String(localized: "已选择 \(count) 项")
+            }
         }
         fingerEraser.addTarget(self, action: #selector(eraseTap(_:)))
         fingerEraser.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]

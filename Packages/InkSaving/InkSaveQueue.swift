@@ -2,6 +2,7 @@
 import Combine
 import DocumentCore
 import Foundation
+import OSLog
 import Persistence
 
 /// The UI owns only the pending preview. Journal I/O and notebook commits
@@ -11,6 +12,14 @@ public final class InkSaveQueue {
     typealias Append = @Sendable ([PendingInk]) async throws -> Void
     typealias Commit = @Sendable ([PendingInk]) async throws -> [QueuedInkResult]
     typealias Pause = @Sendable (Duration) async throws -> Void
+    typealias Isolate = @Sendable (PendingInk) async throws -> Void
+
+    public enum Risk: Sendable, Equatable { case memoryOnly, journaled }
+    public enum Health: Sendable, Equatable { case healthy, degraded(Risk) }
+    public struct Recovery: Sendable {
+        public let items: [PendingInk]
+        public let isPartial: Bool
+    }
 
     public struct Change: Sendable {
         public let items: [PendingInk]
@@ -20,26 +29,43 @@ public final class InkSaveQueue {
     public let committed = PassthroughSubject<Change, Never>()
     @Published public private(set) var unsaved = 0
     @Published public private(set) var storageFull = false
+    @Published public private(set) var health = Health.healthy
+    @Published public private(set) var quarantinedCount = 0
+    @Published public private(set) var atRiskDocuments = Set<UUID>()
 
     private let journal: InkJournal
     private let append: Append
     private let commit: Commit
     private let pause: Pause
+    private let isolate: Isolate
+    private let warningDelay: Duration
     private var pending = [PendingInk]()
     private var staging = [PendingInk]()
+    private var awaitingIsolation = [UUID: PendingInk]()
     private var writing: Task<Void, Never>?
     private var draining: Task<Void, Never>?
-    private var writeRetry: Task<Void, Never>?
-    private var commitRetry: Task<Void, Never>?
+    private var isolating: Task<Void, Never>?
     private var trashRetry: Task<Void, Never>?
-    private var writeDelay = 1
-    private var commitDelay = 1
+    private enum Stage: String { case write, commit, isolation }
+    private struct Failure {
+        let incident = UUID().uuidString
+        var attempts = 0
+        var degraded = false
+        var full = false
+        var deadline: Task<Void, Never>?
+    }
+    private var failures = [Stage: Failure]()
+    private var retries = [Stage: Task<Void, Never>]()
     private var cursor: Int64 = 0
     private var restoreSubscription: AnyCancellable?
     private var rescued = Set<UUID>()
+    private var checkOrphans = false
+    private var quarantined = Set<String>()
+    private var checkQuarantine = true
     private var scanAgain = false
     private var rewind = false
     private static let batchSize = 32
+    private static let logger = Logger(subsystem: "io.github.jiaqi-cai.NoteGoose", category: "InkSaving")
 
     public convenience init(store: NotebookStore) {
         self.init(journal: InkJournal(root: store.root), files: InkPublicationQueue(store: store),
@@ -50,16 +76,48 @@ public final class InkSaveQueue {
     }
 
     init(journal: InkJournal, files: InkPublicationQueue, append: Append? = nil, commit: @escaping Commit,
+         isolate: Isolate? = nil, warningDelay: Duration = .seconds(60),
          pause: @escaping Pause = { try await Task.sleep(for: $0) }) {
         self.files = files
         self.journal = journal
         self.append = append ?? { try await journal.append($0) }
         self.commit = commit
         self.pause = pause
+        self.isolate = isolate ?? { try await journal.isolate($0) }
+        self.warningDelay = warningDelay
     }
 
     public func queuedInk(on page: UUID) -> [Stroke] {
         pending.compactMap { $0.page.id == page ? $0.stroke : nil }
+    }
+
+    /// The caller must check the chosen document's export permission. Never
+    /// expose another notebook's strokes through the selected notebook.
+    public func recoveryInk(for document: UUID) async -> Recovery {
+        let snapshot = await recoverySnapshot()
+        return Recovery(items: snapshot.items.filter { $0.document == document }, isPartial: snapshot.isPartial)
+    }
+
+    public func recoveryDocuments() async -> [UUID: Int] {
+        let snapshot = await recoverySnapshot()
+        return snapshot.items.reduce(into: [:]) { $0[$1.document, default: 0] += 1 }
+    }
+
+    private func recoverySnapshot() async -> Recovery {
+        let snapshot = await journal.snapshot(including: pending)
+        var seen = [UUID: [Int]]()
+        var damaged = snapshot.damaged
+        var items = [PendingInk]()
+        for item in snapshot.items {
+            // A collision can be why the capture was rejected. Preserve all
+            // distinct candidates, including when the first one is malformed.
+            let id = item.stroke.id
+            if seen[id]?.contains(where: { items[$0] == item }) == true { continue }
+            seen[id, default: []].append(items.count)
+            damaged.remove(item.stroke.id.uuidString)
+            items.append(item)
+        }
+        return Recovery(items: items, isPartial: snapshot.unreadable || !damaged.isEmpty)
     }
 
     public func enqueue(_ item: PendingInk) {
@@ -67,20 +125,22 @@ public final class InkSaveQueue {
         pending.append(item)
         staging.append(item)
         unsaved = pending.count
+        if !atRiskDocuments.contains(item.document) { atRiskDocuments.insert(item.document) }
         startWriter()
     }
 
     /// Make one immediate attempt, including after foregrounding. Never wait
     /// for a backoff timer, a trashed notebook, or file provider I/O.
     public func flush() async {
-        writeRetry?.cancel()
-        writeRetry = nil
+        retries.removeValue(forKey: .write)?.cancel()
+        retries.removeValue(forKey: .isolation)?.cancel()
+        startIsolation()
         startWriter()
         await writing?.value
-        commitRetry?.cancel()
-        commitRetry = nil
+        retries.removeValue(forKey: .commit)?.cancel()
         requestDrain()
         await draining?.value
+        await isolating?.value
     }
 
     /// On launch and after a restore include deferred rows before the cursor.
@@ -88,33 +148,25 @@ public final class InkSaveQueue {
         trashRetry?.cancel()
         trashRetry = nil
         rewind = true
+        checkQuarantine = true
         await flush()
     }
 
     private func startWriter() {
-        guard writing == nil, writeRetry == nil, !staging.isEmpty else { return }
+        guard writing == nil, retries[.write] == nil, !staging.isEmpty else { return }
         writing = Task {
             defer { writing = nil }
             while !staging.isEmpty {
                 let batch = Array(staging.prefix(Self.batchSize))
                 do {
-                    try await append(batch)
+                    try await InkDatabaseFailure.$reporting.withValue(true) { try await append(batch) }
                 } catch {
-                    if Self.isOutOfSpace(error) { storageFull = true }
-                    let delay = writeDelay
-                    writeDelay = min(30, 2 * delay)
-                    // Keep unlogged strokes alive even if the window closes.
-                    writeRetry = Task {
-                        do { try await pause(.seconds(delay)) } catch { return }
-                        guard !Task.isCancelled else { return }
-                        writeRetry = nil
-                        startWriter()
-                    }
+                    failed(.write, error)
                     return
                 }
                 staging.removeFirst(batch.count)
-                if staging.isEmpty, storageFull { storageFull = false }
-                writeDelay = 1
+                refreshRisk()
+                succeeded(.write)
                 requestDrain()
             }
         }
@@ -122,18 +174,40 @@ public final class InkSaveQueue {
 
     private func requestDrain() {
         scanAgain = true
-        guard draining == nil, commitRetry == nil else { return }
+        guard draining == nil, retries[.commit] == nil else { return }
         draining = Task {
-            defer { draining = nil }
+            defer {
+                draining = nil
+                if scanAgain, retries[.commit] == nil { requestDrain() }
+            }
             do {
                 while scanAgain {
                     scanAgain = false
                     if rewind { cursor = 0; rewind = false }
-                    let batch = try await journal.read(after: cursor, limit: Self.batchSize)
-                    guard batch.lastSequence > cursor else { continue }
+                    let batch = try await InkDatabaseFailure.$reporting.withValue(true) {
+                        try await journal.read(after: cursor, limit: Self.batchSize)
+                    }
+                    guard batch.lastSequence > cursor else {
+                        if checkOrphans, !scanAgain {
+                            checkOrphans = false
+                            // If neither the payload nor the index identified a
+                            // damaged row, rescue only previews left without a
+                            // matching row after all healthy batches committed.
+                            let missing = Set(pending.map { $0.stroke.id })
+                                .subtracting(staging.map { $0.stroke.id })
+                                .subtracting(awaitingIsolation.keys)
+                            if !missing.isEmpty { recoverDamaged(missing) }
+                        }
+                        await refreshQuarantineIfNeeded()
+                        continue
+                    }
                     let records = batch.records
                     let items = records.map(\.ink)
-                    if !batch.damaged.isEmpty { recoverDamaged(batch.damaged) }
+                    if batch.hasDamage {
+                        checkQuarantine = true
+                        checkOrphans = true
+                        recoverDamaged(batch.damaged.subtracting(items.map { $0.stroke.id }))
+                    }
                     if records.isEmpty {
                         cursor = batch.lastSequence
                         scanAgain = true
@@ -146,7 +220,7 @@ public final class InkSaveQueue {
                         pending.append(item)
                     }
                     if unsaved != pending.count { unsaved = pending.count }
-                    let results = try await commit(items)
+                    let results = try await InkDatabaseFailure.$reporting.withValue(true) { try await commit(items) }
                     guard results.count == records.count else { throw CocoaError(.fileWriteUnknown) }
                     let ids = Set(items.map { $0.stroke.id })
                     pending.removeAll { ids.contains($0.stroke.id) }
@@ -160,25 +234,37 @@ public final class InkSaveQueue {
                         }
                     })
                     for document in documents { files.request(document) }
-                    try await journal.acknowledge(records, results: results)
+                    let changed = try await InkDatabaseFailure.$reporting.withValue(true) {
+                        try await journal.acknowledge(records, results: results)
+                    }
+                    if changed { checkQuarantine = true }
                     cursor = batch.lastSequence
                     if results.contains(.trashed) { scheduleTrashRetry() }
                     scanAgain = true
                 }
-                commitDelay = 1
+                succeeded(.commit)
             } catch {
                 // This includes an acknowledgement interrupted after COMMIT.
                 // The next pass uses the same IDs against the committed history.
-                let delay = commitDelay
-                commitDelay = min(30, 2 * delay)
-                commitRetry = Task {
-                    do { try await pause(.seconds(delay)) } catch { return }
-                    guard !Task.isCancelled else { return }
-                    commitRetry = nil
-                    requestDrain()
-                }
+                failed(.commit, error)
+                await refreshQuarantineIfNeeded()
             }
         }
+    }
+
+    /// A failed commit or damaged journal must not hide earlier isolation
+    /// files. An unavailable folder must not hold up later, healthy batches.
+    private func refreshQuarantineIfNeeded() async {
+        guard checkQuarantine else { return }
+        checkQuarantine = false
+        let result = await journal.quarantinedIDs()
+        if result.complete {
+            quarantined = result.ids
+        } else {
+            quarantined.formUnion(result.ids)
+            checkQuarantine = true
+        }
+        refreshCount()
     }
 
     private func recoverDamaged(_ ids: Set<UUID>) {
@@ -188,12 +274,119 @@ public final class InkSaveQueue {
             if rescued.insert(item.stroke.id).inserted {
                 staging.append(item)
             } else {
-                pending.removeAll { $0.stroke.id == item.stroke.id }
-                rescued.remove(item.stroke.id)
-                unsaved = pending.count
+                awaitingIsolation[item.stroke.id] = item
+                Self.logger.error("Repeated journal damage for stroke \(item.stroke.id.uuidString, privacy: .private(mask: .hash)) page \(item.page.id.uuidString, privacy: .private(mask: .hash))")
             }
         }
+        refreshRisk()
         startWriter()
+        startIsolation()
+    }
+
+    private func startIsolation() {
+        guard isolating == nil, retries[.isolation] == nil, !awaitingIsolation.isEmpty else { return }
+        isolating = Task {
+            defer { isolating = nil }
+            while !awaitingIsolation.isEmpty {
+                var failure: Error?
+                for (id, item) in awaitingIsolation {
+                    do {
+                        try await InkDatabaseFailure.$reporting.withValue(true) { try await isolate(item) }
+                        // Never withdraw the only usable preview until the
+                        // independent copy has been synced and read back.
+                        awaitingIsolation[id] = nil
+                        pending.removeAll { $0.stroke.id == id }
+                        rescued.remove(id)
+                        quarantined.insert(id.uuidString)
+                        refreshCount()
+                        refreshRisk()
+                        unsaved = pending.count
+                        committed.send(Change(items: [item], results: [.isolated("recovery-copy")]))
+                    } catch {
+                        if failure == nil || Self.isOutOfSpace(error) { failure = error }
+                    }
+                }
+                if let failure {
+                    failed(.isolation, failure)
+                    return
+                }
+            }
+            succeeded(.isolation)
+        }
+    }
+
+    private func refreshCount() {
+        let count = quarantined.subtracting(rescued.map(\.uuidString)).count
+        if quarantinedCount != count { quarantinedCount = count }
+    }
+
+    private func refreshRisk() {
+        var documents = Set(staging.map(\.document))
+        documents.formUnion(awaitingIsolation.values.map(\.document))
+        if atRiskDocuments != documents { atRiskDocuments = documents }
+    }
+
+    private func updateHealth() {
+        let atRisk = [failures[.write], failures[.isolation]].compactMap { $0 }
+        let full = atRisk.contains { $0.full }
+        if storageFull != full { storageFull = full }
+        let next: Health
+        if atRisk.contains(where: { $0.degraded }) {
+            next = .degraded(.memoryOnly)
+        } else if failures[.commit]?.degraded == true {
+            next = .degraded(atRisk.isEmpty ? .journaled : .memoryOnly)
+        } else {
+            next = .healthy
+        }
+        if health != next { health = next }
+    }
+
+    private func failed(_ stage: Stage, _ error: Error) {
+        var failure = failures[stage] ?? Failure()
+        failure.attempts += 1
+        failure.full = failure.full || Self.isOutOfSpace(error)
+        let database = error as? InkDatabaseFailure
+        let urgent = database?.requiresAttention == true || error is DecodingError || error is EncodingError ||
+            (error as? CocoaError)?.code == .fileReadCorruptFile
+        if urgent || failure.attempts >= 3 {
+            failure.degraded = true
+            failure.deadline?.cancel()
+        } else if failure.deadline == nil {
+            // A second attempt may itself stall. Measure elapsed time from
+            // the first failure independently of the retry loop.
+            failure.deadline = Task { [weak self, warningDelay] in
+                do { try await Task.sleep(for: warningDelay) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                failures[stage]?.degraded = true
+                updateHealth()
+            }
+        }
+        if failure.attempts == 1 || failure.attempts == 3 {
+            let code = database.map { Int($0.code) } ?? (error as NSError).code
+            let kind = database == nil ? "system" : "sqlite"
+            Self.logger.error("Ink \(stage.rawValue, privacy: .public) incident=\(failure.incident, privacy: .public) \(kind, privacy: .public)=\(code, privacy: .public) attempts=\(failure.attempts, privacy: .public) full=\(failure.full, privacy: .public)")
+        }
+        failures[stage] = failure
+        updateHealth()
+        let delay = min(30, 1 << min(5, failure.attempts - 1))
+        // A retry owns the queue even if its last window closes.
+        retries[stage] = Task {
+            do { try await pause(.seconds(delay)) } catch { return }
+            guard !Task.isCancelled else { return }
+            retries[stage] = nil
+            switch stage {
+            case .write: startWriter()
+            case .commit: requestDrain()
+            case .isolation: startIsolation()
+            }
+        }
+    }
+
+    private func succeeded(_ stage: Stage) {
+        guard let previous = failures.removeValue(forKey: stage) else { return }
+        previous.deadline?.cancel()
+        updateHealth()
+        Self.logger.info("Ink \(stage.rawValue, privacy: .public) resumed")
     }
 
     private func scheduleTrashRetry() {

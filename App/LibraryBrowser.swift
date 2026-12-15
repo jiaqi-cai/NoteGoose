@@ -71,12 +71,18 @@ private struct ResumeNotebookCard:View {
         } label: {
             VStack(alignment:.leading,spacing:4) {
                 preview.frame(height:84)
+                    .overlay(alignment: .topTrailing) {
+                        if library.blockedReasons[item.id] != nil {
+                            Image(systemName: "icloud.slash").font(.callout)
+                                .padding(6).background(.regularMaterial, in: Circle()).padding(3)
+                        }
+                    }
                 Text(item.title).font(.subheadline.weight(.medium)).lineLimit(2)
                 if unavailable { Image(systemName:"exclamationmark.triangle").accessibilityLabel("无法读取页面预览") }
             }.contentShape(Rectangle())
         }.accessibilityLabel(item.title)
          .accessibilityIdentifier("open-tab-"+item.id.uuidString)
-         .accessibilityValue(number.map { String(localized: "第 \($0) 页，共 \(item.pageCount) 页") } ?? "")
+         .accessibilityValue(library.blockedReasons[item.id] != nil ? String(localized: "此笔记的同步已暂停") : number.map { String(localized: "第 \($0) 页，共 \(item.pageCount) 页") } ?? "")
          .task(id:item.id) {
              page = nil; source = nil; number = nil; unavailable = false
              do {
@@ -852,7 +858,23 @@ final class NotebookBrowserHost: NSObject, ObservableObject, @preconcurrency UID
             importItem?.image = UIImage(systemName:busy ? "arrow.down.circle.dotted" : "square.and.arrow.down")
             importItem?.accessibilityValue = busy ? String(localized: "正在导入") : nil
         }.store(in:&subscriptions)
-        browser.additionalTrailingNavigationBarButtonItems = [find,home,settings,importItem]
+        let regular = [find, home, settings, importItem]
+        browser.additionalTrailingNavigationBarButtonItems = regular
+        let status = UIBarButtonItem(image: UIImage(systemName: "exclamationmark.triangle"), primaryAction: UIAction { [weak self] _ in
+            guard let self, let library else { return }
+            present(AnyView(SaveStatusPanel(library: library, document: nil)))
+        })
+        status.accessibilityIdentifier = "library-save-attention"
+        status.accessibilityLabel = String(localized: "保存与同步")
+        if let library {
+            Publishers.CombineLatest4(library.$inkStorageFull, library.$inkHealth, library.$quarantinedInk,
+                                      library.$blockedReasons)
+                .map { full, health, count, reasons in full || health != .healthy || count > 0 || !reasons.isEmpty }
+                .removeDuplicates()
+                .sink { [weak browser] needed in
+                    browser?.additionalTrailingNavigationBarButtonItems = needed ? [status] + regular : regular
+                }.store(in: &subscriptions)
+        }
 
         browser.onAppear = { [weak self] in self?.scheduleRoute() }
         return browser

@@ -15,6 +15,129 @@ final class CloudInkPendingTests: XCTestCase {
         try NativePenModel().stroke([Sample(Point(x, 30), 0), Sample(Point(x + 20, 45), 0.12)], brush: Brush())
     }
 
+    private enum FirstErase { case current, legacy, missingEvidence, undoAdd, insertedPage, wholeEraser }
+
+    // Both replicas start with S. A removes it locally, but B publishes S+T
+    // before A gets a chance to write. Only T should survive publication.
+    private func firstErase(_ scenario: FirstErase) async throws {
+        let root = try NativePackage.directory()
+        defer { try? fm.removeItem(at: root) }
+        let library = root.appendingPathComponent("A")
+        let a = try NotebookStore(root: library)
+        let folder = root.appendingPathComponent("One/com~apple~CloudDocs")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let doc = try await a.createBlank(title: "Seed")
+        let id = doc.id, page = doc.pages[0].id
+        let original = try mark(10), addition = try mark(70)
+        try await a.append(original, to: page)
+        let file: URL
+        if scenario == .current {
+            file = try await a.createWorkingFileInBackground(id, in: folder, external: true)
+        } else {
+            // Reproduce a v16 initial publication predating first-save clocks.
+            file = folder.appendingPathComponent("Seed.notegoose")
+            let writer = UUID()
+            let seed = try await a.snapshot(id)
+            let history = try await a.structureArchiveData(for: id)
+            let state = try NotebookFilePackage.write(seed, at: file, replacing: nil, writer: writer, position: nil,
+                pdf: { _ in root }, image: { _ in root }, audio: { _ in root }, pageStructure: history)
+            try await a.bind(id, at: file, writer: writer, digest: state.digest, revision: seed.revision,
+                             fileDocumentID: id, external: true, metadata: doc)
+        }
+        let base = try NotebookFilePackage.read(file)
+        let checkpoint = try await a.link(id)
+        XCTAssertEqual(base.manifest.version, 16)
+        XCTAssertEqual(base.manifest.pageInkClocks?[page.uuidString] != nil, scenario == .current)
+        XCTAssertEqual(checkpoint?.inkClock != nil, scenario == .current)
+        let other = root.appendingPathComponent("Two/com~apple~CloudDocs/" + file.lastPathComponent)
+        try fm.createDirectory(at: other.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.copyItem(at: file, to: other)
+        let b = try NotebookStore(root: root.appendingPathComponent("B"))
+        _ = try await b.openWorkingFile(other, external: true) { _ in [] }
+        let removal: PageCommand
+        switch scenario {
+        case .undoAdd: removal = .undo
+        case .wholeEraser:
+            removal = .partialErase(page: page, trail: [Point(10, 30), Point(30, 45)], wholeIDs: [original.id])
+        default: removal = .eraseStrokes(page: page, ids: [original.id])
+        }
+        _ = try await a.edit(doc, removal)
+        let erased = try await a.strokes(on: page)
+        XCTAssertTrue(erased.isEmpty)
+        try await b.append(addition, to: page)
+        if scenario == .insertedPage {
+            _ = try await b.edit(doc, .insert(relativeTo: page, side: .after, template: .blank))
+        }
+        _ = try await b.publishWorkingFile(id)
+        let remote = try NotebookFilePackage.read(other)
+        XCTAssertNotNil(remote.manifest.pageInkClocks?[page.uuidString])
+        try fm.removeItem(at: file)
+        try fm.copyItem(at: other, to: file)
+        if scenario == .missingEvidence {
+            let db = try Database(library.appendingPathComponent("notes.sqlite"))
+            try db.run("DELETE FROM operations WHERE doc=? AND command='eraseStrokes'", [.text(id.uuidString)])
+            do {
+                _ = try await a.publishWorkingFile(id)
+                XCTFail("Cannot infer an erase from a missing stroke alone")
+            } catch is SyncBlockedError {}
+            let local = try await a.strokes(on: page)
+            let link = try await a.link(id)
+            let pending = try await a.loadPending(for: id)
+            XCTAssertTrue(local.isEmpty)
+            XCTAssertEqual(link?.digest, base.digest)
+            XCTAssertNotNil(link?.blocked)
+            XCTAssertNil(pending)
+            XCTAssertEqual(try NotebookFilePackage.verifiedDigest(file), remote.digest)
+            return
+        }
+        let restarted = try NotebookStore(root: library)
+        _ = try await restarted.publishWorkingFile(id)
+        let local = try await restarted.strokes(on: page)
+        let dirty = try await restarted.hasUnpublishedEdits(id)
+        XCTAssertEqual(local, [addition])
+        XCTAssertFalse(dirty)
+        let fresh = try NotebookStore(root: root.appendingPathComponent("Reader"))
+        let reopened = try await fresh.openWorkingFile(file) { _ in [] }
+        let published = try await fresh.snapshot(reopened.id)
+        XCTAssertEqual(published.pages[0].strokes, [addition])
+        XCTAssertEqual(published.pages.count, scenario == .insertedPage ? 2 : 1)
+        let final = try await restarted.link(id)
+        let clock = try await restarted.decodeClock(final?.inkClock, note: reopened)
+        XCTAssertEqual(clock.strokes[page]?[original.id]?.visibility, 1)
+        if scenario == .legacy {
+            // Deliberately undoing the erase must still restore the original
+            // mark in front of the newly received one.
+            _ = try await restarted.edit(reopened, .undo)
+            _ = try await restarted.publishWorkingFile(id)
+            let restored = try await restarted.strokes(on: page)
+            XCTAssertEqual(restored, [original, addition])
+        }
+    }
+
+    func testInitialClockProtectsErasureBeforeFirstConcurrentPublication() async throws {
+        try await firstErase(.current)
+    }
+
+    func testUnclockedErasureSurvivesFirstPeerPublicationAndRestart() async throws {
+        try await firstErase(.legacy)
+    }
+
+    func testUnclockedWholeStrokeEraserSurvivesFirstPeerPublication() async throws {
+        try await firstErase(.wholeEraser)
+    }
+
+    func testUnclockedMissingErasureEvidenceBlocksWithoutChangingEitherSide() async throws {
+        try await firstErase(.missingEvidence)
+    }
+
+    func testUnclockedUndoOfOriginalStrokeSurvivesFirstPeerPublication() async throws {
+        try await firstErase(.undoAdd)
+    }
+
+    func testUnclockedErasureSurvivesConcurrentPageInsertion() async throws {
+        try await firstErase(.insertedPage)
+    }
+
     // Publish the complete page structure before forking. Both replicas then
     // change only the ink on page one. Page two already has its own clock.
     private func conflict(in root: URL, third: URL? = nil) async throws -> (NotebookStore, Notebook, URL, [Stroke]) {

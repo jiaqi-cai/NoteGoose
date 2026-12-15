@@ -970,10 +970,7 @@ struct NotebookEditor: View {
     }
 
     private var documentSaveStatus: String {
-        if library.inkStorageFull { return String(localized: "存储空间不足，清理后会自动保存") }
-        if library.pendingFiles.contains(note.id) { return String(localized: "已保存到本机，正在同步") }
-        if library.unsaved > 0 { return String(localized: "正在保存 \(library.unsaved) 笔") }
-        return String(localized: "已保存 \(library.currentStrokeCount) 笔")
+        library.saveStatus(for: note.id).label(saved: library.currentStrokeCount)
     }
 
     @ViewBuilder private var contextualDock: some View {
@@ -1110,6 +1107,7 @@ struct NotebookEditor: View {
                                     .accessibilityHidden(navigationStart?.tab == .search)
                             }
                             .fixedSize(horizontal:false,vertical:true).buttonStyle(.plain).padding(.horizontal,10).padding(.top,8)
+                            SaveStatusButton(library: library, document: note.id)
                             if textMode, !readOnly {
                                 EditorGlassGroup {
                                     TextToolBar(state:viewport.inlineText,defaults:textToolDefaults,

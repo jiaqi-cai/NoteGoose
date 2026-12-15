@@ -65,6 +65,15 @@ extension NotebookStore {
 
     /// When another writer replaced the base, merge from the last accepted
     /// clock, including tombstones that never made it into the old FileLink.
+    func pendingMetadata(_ pending: PendingTarget) throws -> DocumentMetadata? {
+        guard let generation = pending.stage else { return pending.snapshot.map { DocumentMetadata($0.value.document) } }
+        let target = try NotebookFilePackage.read(stageURL(generation))
+        guard target.digest == pending.targetDigest, target.manifest.document.id == pending.document else {
+            throw NativePackage.invalid
+        }
+        return DocumentMetadata(target.manifest.document)
+    }
+
     func pendingClock(_ pending: PendingTarget, binding: FileLink) throws -> Data? {
         guard let generation = pending.stage else { return pending.inkClock }
         let folder = stageURL(generation)
@@ -124,7 +133,7 @@ extension NotebookStore {
         let inkClock = try clock ?? pending.inkClock ?? clockData(published.manifest, in: actual)
         try bind(id, at: url, writer: pending.writer, digest: published.digest, revision: pending.targetRevision,
                  fileDocumentID: id, fileRevision: published.manifest.revision,
-                 retired: retired.isEmpty ? nil : retired, external: true, inkClock: inkClock)
+                 retired: retired.isEmpty ? nil : retired, external: true, inkClock: inkClock, metadata: published.manifest.document)
         try interruptPublication(.afterBindBeforeClear)
         guard try clearPending(for: id, expectedDigest: pending.targetDigest) else {
             throw NoteError.invalid("有更新的待发布文稿，请重试")

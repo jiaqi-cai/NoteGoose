@@ -5,6 +5,7 @@ import CSQLite
 import DocumentCore
 import NativeDocumentIO
 import NativeDocumentReader
+import OSLog
 
 // One register per original stroke. A partial erasure replaces the complete
 // family of fragments in that register. A whole erasure leaves a tombstone.
@@ -181,6 +182,52 @@ extension NotebookStore {
         return result
     }
 
+    /// Older initial publications carried no register for pre-existing ink.
+    /// In that case a missing local family might be new on the other device,
+    /// or it might be an erase that has not reached the file yet.
+    private func recoverUnclockedDeletions(_ ink: inout InkValues, document: UUID, page: UUID,
+                                           since revision: Int, incoming: [Stroke], peer: [Stroke],
+                                           now: inout Int64) throws {
+        var positions = [UUID: Int](), candidates = [UUID: UUID]()
+        for mark in incoming + peer {
+            let root = rootID(mark)
+            if positions[root] == nil { positions[root] = positions.count }
+            if ink.groups[root] == nil {
+                candidates[mark.id] = root
+                candidates[root] = root
+            }
+        }
+        guard !candidates.isEmpty else { return }
+        let removed = try removedInkFamilies(document: document, page: page, since: revision)
+        // Slots survive erasure for undo. An existing slot proves we saw a
+        // mark, but cannot by itself prove why it disappeared from this page.
+        let uncertain = candidates.compactMap { removed.contains($0.value) ? nil : Value.text($0.key.uuidString) }
+        for start in stride(from: 0, to: uncertain.count, by: 400) {
+            let batch = Array(uncertain[start..<min(uncertain.count, start + 400)])
+            let parameters = Array(repeating: "?", count: batch.count).joined(separator: ",")
+            guard try db.query("SELECT 1 FROM stroke_order WHERE stroke IN (\(parameters)) LIMIT 1",
+                               batch, read: { _ in true }).isEmpty else {
+                throw SyncBlockedError("旧文稿缺少可核实的笔迹删除记录，已保留两端文稿")
+            }
+        }
+        let erased = Set(candidates.values).intersection(removed)
+        guard !erased.isEmpty else { return }
+        // Keep the original slots reserved so undo can restore the old paint
+        // order. No prior clock is available to assert a parent fingerprint.
+        let reserved = Set(erased.compactMap { positions[$0] })
+        var position = 0
+        for (id, _) in ink.clock.sorted(by: { $0.value.position < $1.value.position }) {
+            while reserved.contains(position) { position += 1 }
+            ink.clock[id]?.position = position
+            position += 1
+        }
+        for id in erased {
+            guard let slot = positions[id] else { throw NativePackage.invalid }
+            ink.clock[id] = InkStamp(position: slot, generation: 1, hash: Data(), parent: Data(),
+                                     visibility: 1, time: try nextTime(&now))
+        }
+    }
+
     private func objectValues(_ objects:[String:Data], prior:PageObjects, local:Bool,
                               deleted:Set<String> = [], now: inout Int64) throws -> PageObjects {
         var records = prior
@@ -336,7 +383,7 @@ extension NotebookStore {
         return (content,merged,preserve)
     }
 
-    private func mergedPage(_ here:CommittedPage, strokes:[Stroke], objects:[String:Data]) throws -> CommittedPage {
+    private func mergedPage(_ here:CommittedPage, strokes:[Stroke], objects:[String:Data], descriptor: NotePage? = nil) throws -> CommittedPage {
         var images = [PageImage](), shapes = [PageShape](), texts = [TextBox]()
         var order = here.layerOrder, locks = here.lockedRefs ?? []
         for (key,data) in objects {
@@ -362,7 +409,7 @@ extension NotebookStore {
         live.formUnion(texts.map { LayerRef(.text,$0.id) })
         order = order.filter { $0.kind == .ink || live.contains($0) }
         locks = locks.filter { $0.kind == .ink || live.contains($0) }
-        return CommittedPage(page:here.page,strokes:strokes,textBoxes:texts,images:images,shapes:shapes,
+        return CommittedPage(page:descriptor ?? here.page,strokes:strokes,textBoxes:texts,images:images,shapes:shapes,
                              layerOrder:order,lockedRefs:locks)
     }
 
@@ -457,7 +504,15 @@ extension NotebookStore {
     /// clock objects returns nil, preserving normal reading and conflict safety.
     func bindingClock(for manifest:NativePackage.Manifest, in folder:URL?) throws -> Data? {
         guard manifest.pageInkClocks != nil else { return manifest.inkClock }
-        guard let folder, let clocks = try? NotebookFilePackage.readClocks(manifest,in:folder) else { return nil }
+        guard let folder else { return nil }
+        let clocks: [String: Data]
+        do {
+            guard let verified = try NotebookFilePackage.readClocks(manifest, in: folder) else { return nil }
+            clocks = verified
+        } catch {
+            Self.checkpointLog.error("Binding has no verified ink history, code=\((error as NSError).code)")
+            return nil
+        }
         _ = try decodeClockPages(clocks,note:manifest.document)
         return Self.clockMagic + (try encoder.encode(clocks))
     }
@@ -520,6 +575,17 @@ extension NotebookStore {
         return pages
     }
 
+    /// A populated first package must identify its original stroke families
+    /// before another replica can observe them and publish a competing edit.
+    func initialInkClock(_ snapshot: DocumentSnapshot) throws -> ClockArchive? {
+        var clock = InkClock(), now: Int64 = 0
+        for page in snapshot.pages where !page.strokes.isEmpty {
+            try Task.checkCancellation()
+            clock[page.page.id] = try values(page.strokes, prior: nil, local: true, now: &now).clock
+        }
+        return clock.isEmpty ? nil : try encodeClock(clock)
+    }
+
     func clockForFullSave(_ snapshot:DocumentSnapshot, from old:NotebookFilePackage.State, link:FileLink) throws -> ClockArchive? {
         guard link.external == true,old.manifest.document.id == snapshot.document.id,
               let bytes = link.inkClock ?? old.manifest.inkClock else { return nil }
@@ -575,7 +641,7 @@ extension NotebookStore {
               archive.state.map({ $0.document == archive.document }) ?? true else {
             throw NativePackage.invalid
         }
-        return archive
+        return try archive.repairingLegacyTransfers()
     }
 
     func reconcileCloud(_ id:UUID, at url:URL, binding:FileLink, opening:Bool = false,
@@ -596,7 +662,7 @@ extension NotebookStore {
                           try !hasPending(for: id) else { return false }
                     try bind(id,at:url,writer:binding.writer,digest:binding.digest,revision:binding.revision,
                              fileDocumentID:id,fileRevision:binding.fileRevision,retired:binding.retired,
-                             external:true,inkClock:binding.inkClock)
+                             external:true,inkClock:binding.inkClock,metadata:state.manifest.document,replacing:binding)
                 }
                 return true
             }
@@ -631,6 +697,7 @@ extension NotebookStore {
             var baseline = current
             if let old {
                 baseline.inkClock = try pendingClock(old, binding: current)
+                baseline.metadata = try pendingMetadata(old)
                 baseline.digest = old.targetDigest
                 baseline.revision = old.targetRevision
             }
@@ -661,8 +728,8 @@ extension NotebookStore {
                     disk: disk, peer: peer, old: old, remote: remote, localRevision: initialRevision)
             } else {
                 var merged = local
-                if let other = remote?.state { merged = merged.merged(with: other) }
-                if let other = peer?.structure?.state { merged = merged.merged(with: other) }
+                if let other = remote?.state { merged = try merged.mergingForPublication(with: other) }
+                if let other = peer?.structure?.state { merged = try merged.mergingForPublication(with: other) }
                 result = try mergeCloud(id, at: actual, url: url, binding: baseline, disk: disk, peer: peer,
                                         old: old, remoteStructure: remote, mergedState: merged, local: initialRevision)
             }
@@ -820,7 +887,12 @@ extension NotebookStore {
                   manifest.supportsColors(of:there), manifest.version >= 2 || !there.hasRotatedObjects else { return nil }
             try diskCheck.validate(there)
             let diskValues = try values(there.strokes,prior:remote.strokes[page.id],local:false,now:&now)
-            var localValues = try values(here.strokes,prior:same ? diskValues.clock : prior.strokes[page.id],local:true,now:&now)
+            let inkPrior = same ? diskValues.clock : prior.strokes[page.id]
+            var localValues = try values(here.strokes, prior: inkPrior, local: true, now: &now)
+            if inkPrior == nil {
+                try recoverUnclockedDeletions(&localValues, document: id, page: page.id, since: binding.revision,
+                    incoming: there.strokes, peer: peer?.rows[page.id]?.strokes ?? [], now: &now)
+            }
             if legacy {
                 let branch = peer?.rows[page.id] ?? there
                 let prefix = zip(here.strokes,branch.strokes).prefix(while:{ $0 == $1 }).count
@@ -966,13 +1038,14 @@ extension NotebookStore {
             if disk.digest == binding.digest, peer == nil { return nil }
             throw SyncBlockedError("远端文稿缺少页面同步历史，已保留本机与原文稿")
         }
-        var mergedState = localState.merged(with: remoteState)
+        var mergedState = try localState.mergingForPublication(with: remoteState)
         if let peer {
             guard let state = peer.structure?.state, peer.state.manifest.tags == manifest.tags else {
                 throw SyncBlockedError("冲突版本缺少可合并的页面同步历史，已保留两端文稿")
             }
-            mergedState = mergedState.merged(with: state)
+            mergedState = try mergedState.mergingForPublication(with: state)
         }
+        let diskUnchanged = binding.digest == disk.digest && peer == nil
         try NotebookFilePackage.verifyObjects(disk, in: file)
         guard try sameAudio(note, manifest) else {
             throw SyncBlockedError("页面结构合并暂不支持音频差异，已保留本机音频与原文稿")
@@ -1028,8 +1101,27 @@ extension NotebookStore {
             let peerPage = peer?.rows[pageID]
             let available = [local, remote, peerPage].compactMap { $0 }
             guard let first = available.first else { throw NativePackage.invalid }
-            guard available.allSatisfy({ $0.page == first.page }) else {
-                throw SyncBlockedError("页面几何不同且暂时无法安全合并，已保留本机与原文稿")
+            let key = pageID.uuidString
+            guard let pageState = mergedState.pages[key] else { throw NativePackage.invalid }
+            let descriptor = try pageState.resolvedDescriptor(available, unchangedDisk: diskUnchanged)
+            if available.contains(where: { $0.page.withBookmarks([]) != descriptor.withBookmarks([]) }) {
+                // Rotation or cropping changes the coordinate system, including
+                // ink, images and layer geometry. Install one complete revision.
+                let branches = [(local, localState.pages[key]), (remote, remoteState.pages[key]),
+                                (peerPage, peer?.structure?.state?.pages[key])]
+                let winner = try pageState.transformedPage(descriptor, branches: branches, unchangedDisk: diskUnchanged)
+                let clocks = winner == 0 ? prior : (winner == 1 ? remoteClocks : peerClocks)
+                guard let row = branches[winner].0 else { throw NativePackage.invalid }
+                let ink = try values(row.strokes, prior: clocks.strokes[pageID], local: winner == 0, now: &now)
+                combined[pageID] = ink.clock.isEmpty ? nil : ink.clock
+                combinedObjects[pageID] = try objectValues(pageObjects(row), prior: clocks.objects[pageID] ?? [:],
+                                                            local: winner == 0, now: &now)
+                liveResults[pageID] = row
+                if let local {
+                    if local != row { replacements.append((local, row)) }
+                } else { insertions.append(row) }
+                if local != row { changed.insert(pageID); received += 1 }
+                continue
             }
             // A peer may be the only surviving source for a page, or share
             // it with just one of the two primary branches.
@@ -1053,8 +1145,12 @@ extension NotebookStore {
                 try values($0.strokes, prior: secondary.strokes[pageID], local: false, now: &now)
             }
             let same = local != nil && remote != nil && binding.digest == disk.digest
-            var ink = try values(first.strokes, prior: same ? incoming?.clock : primary.strokes[pageID],
-                                 local: local != nil, now: &now)
+            let inkPrior = same ? incoming?.clock : primary.strokes[pageID]
+            var ink = try values(first.strokes, prior: inkPrior, local: local != nil, now: &now)
+            if local != nil, inkPrior == nil {
+                try recoverUnclockedDeletions(&ink, document: id, page: pageID, since: binding.revision,
+                                               incoming: second?.strokes ?? [], peer: third?.strokes ?? [], now: &now)
+            }
             let result: CommittedPage
             if let second, let incoming {
                 if !same { try ink.join(incoming, preserve: &preserve) }
@@ -1069,7 +1165,7 @@ extension NotebookStore {
                     deleted: deleted, now: &now)
                 preserve = preserve || objects.preserve
                 combinedObjects[pageID] = objects.clock
-                result = try mergedPage(first, strokes: ink.rows, objects: objects.content)
+                result = try mergedPage(first, strokes: ink.rows, objects: objects.content, descriptor: descriptor)
             } else {
                 combinedObjects[pageID] = try objectValues(pageObjects(first), prior: primary.objects[pageID] ?? [:],
                                                             local: local != nil, now: &now)
@@ -1105,9 +1201,60 @@ extension NotebookStore {
             changed.formUnion(orderedIDs)
             received = max(received, 1)
         }
+        // A package only carries reachable targets. Compare the same visible
+        // subset on all replicas, so hiding a deleted page is not a field edit.
+        var branches = [(note, localState), (manifest.document, remoteState)]
+        if let peer, let history = peer.structure?.state { branches.append((peer.state.manifest.document, history)) }
+        func visibleFields(_ source: Notebook, history: SyncDocumentState) -> Notebook {
+            var visible = source
+            visible.coverPageID = source.coverPageID.flatMap { liveSet.contains($0) ? $0 : nil }
+            visible.contents = source.contents?.projected(onto: liveSet)
+            // On undo, the other replica may have seen only the projection
+            // with this page deleted. Restore omitted targets only for the
+            // identical field history and an exact match on all other pages.
+            let restored = liveSet.filter { id in
+                guard let page = history.pages[id.uuidString] else { return false }
+                return !page.isLive && page.hasDeleteHistory
+            }
+            guard !restored.isEmpty else { return visible }
+            let retained = liveSet.subtracting(restored)
+            for (other, otherHistory) in branches {
+                if visible.coverPageID == nil, let cover = other.coverPageID, restored.contains(cover),
+                   history.metadata?.cover == otherHistory.metadata?.cover {
+                    visible.coverPageID = cover
+                }
+                if history.metadata?.outline == otherHistory.metadata?.outline,
+                   let full = other.contents?.projected(onto: liveSet),
+                   full.projected(onto: retained) == visible.contents {
+                    visible.contents = full
+                }
+            }
+            return visible
+        }
+        let fields = try DocumentMetadata.reconcile(
+            local: visibleFields(note, history: localState), remote: visibleFields(manifest.document, history: remoteState),
+            peer: branches.count == 3 ? visibleFields(branches[2].0, history: branches[2].1) : nil,
+            localState: localState, remoteState: remoteState, peerState: peer?.structure?.state,
+            base: binding.metadata, diskUnchanged: diskUnchanged, localUnchanged: localRevision == binding.revision)
         let mergedNotebook = Notebook(id: note.id, title: note.title, sourceHash: note.sourceHash,
-                                      pages: pages, coverPageID: note.coverPageID.flatMap { liveSet.contains($0) ? $0 : nil },
-                                      contents: note.contents?.projected(onto: Set(pages.map(\.id))))
+                                      pages: pages, coverPageID: fields.cover, contents: fields.outline)
+        // Only SQLite owns local undo records. Keep their hidden targets out
+        // of the published snapshot and never override a newer remote field.
+        var indexedNotebook = mergedNotebook
+        let targets = Set((note.contents?.headings.compactMap(\.pageID) ?? []) + [note.coverPageID].compactMap { $0 })
+        let hidden = targets.subtracting(localPages.keys).subtracting(liveSet)
+        if !hidden.isEmpty {
+            let restorable = try Self.detachedPageIDs(in: db, document: id).intersection(hidden)
+            let localFields = localState.metadata ?? .init(), finalFields = mergedState.metadata ?? .init()
+            if localFields.cover == finalFields.cover, fields.cover == nil,
+               let cover = note.coverPageID, restorable.contains(cover) {
+                indexedNotebook.coverPageID = cover
+            }
+            if localFields.outline == finalFields.outline, note.contents?.projected(onto: liveSet) == fields.outline {
+                indexedNotebook.contents = note.contents?.projected(onto: liveSet.union(restorable))
+            }
+        }
+        if indexedNotebook != note { received = max(1, received) }
         let orderedPages = orderedIDs.compactMap { liveResults[$0] }
         var validation = try DocumentValidation(mergedNotebook, images: [:], requireImageResources: false)
         for page in orderedPages { try validation.validate(page) }
@@ -1147,7 +1294,7 @@ extension NotebookStore {
         let versions = try mergeVersions(id, file: file, disk: manifest, peer: peer,
             keepLocal: preserve && !replacements.isEmpty, keepDisk: preserve && disk.digest != binding.digest,
             keepPeer: preserve)
-        return StructureMergePlan(notebook: mergedNotebook,
+        return StructureMergePlan(notebook: indexedNotebook,
                                   mergedState: mergedState, replacements: replacements,
                                   insertions: insertions, deletions: deletions, archive: archive,
                                   structureResources: structure.resources,

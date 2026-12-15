@@ -14,11 +14,11 @@ actor PublicationConnection {
         return connection
     }
 
-    func unpublishedWorkingDocumentIDs(at root: URL) async throws -> [UUID] {
+    func workingCheckpoints(at root: URL) async throws -> NotebookStore.WorkingCheckpoints {
         // A startup journal replay may already be publishing. Keep the
         // one-shot scan off that worker while a provider holds its grant.
         let reader = try NotebookStore(publicationRoot: root, readOnly: true)
-        return try await reader.unpublishedWorkingDocumentIDs()
+        return try await reader.workingCheckpoints()
     }
 }
 
@@ -46,15 +46,20 @@ extension NotebookStore {
         }
     }
 
-    package nonisolated func publishAndCheck(_ id: UUID) async throws -> PublicationReceipt {
+    package nonisolated func publishAndCheck(_ id: UUID, retryBlocked: Bool = false) async throws -> PublicationReceipt {
         try Task.checkCancellation()
-        return try await publicationConnection.store(at: root).publishWithReceipt(id)
+        return try await publicationConnection.store(at: root).publishWithReceipt(id, retryBlocked: retryBlocked)
     }
 
-    private func publishWithReceipt(_ id: UUID) throws -> PublicationReceipt {
-        let before = try? notebook(id).pages
+    private func publishWithReceipt(_ id: UUID, retryBlocked: Bool) throws -> PublicationReceipt {
+        // Journal replay and scene transitions may arrive before the async
+        // startup scan. Always check the persisted reason on this worker.
+        if !retryBlocked, let reason = try syncBlockedReason(for: id) {
+            throw SyncBlockedError(reason)
+        }
+        let before = try notebook(id)
         let changed = try saveWorkingFileReceivingInk(id)
-        let after = try? notebook(id).pages
+        let after = try notebook(id)
         return PublicationReceipt(pages: changed, structureChanged: before != after,
                                   unpublished: try hasUnpublishedEdits(id))
     }
@@ -73,7 +78,12 @@ extension NotebookStore {
     /// scan only inspects the local checkpoints, including for offline files.
     package nonisolated func unpublishedWorkingDocuments() async throws -> [UUID] {
         try Task.checkCancellation()
-        return try await publicationConnection.unpublishedWorkingDocumentIDs(at: root)
+        return try await publicationCheckpoints().unpublished
+    }
+
+    package nonisolated func publicationCheckpoints() async throws -> WorkingCheckpoints {
+        try Task.checkCancellation()
+        return try await publicationConnection.workingCheckpoints(at: root)
     }
 
     public nonisolated func createWorkingFileInBackground(_ id: UUID, in folder: URL,

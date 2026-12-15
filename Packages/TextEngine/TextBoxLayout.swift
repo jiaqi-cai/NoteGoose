@@ -41,6 +41,9 @@ public struct TextBoxLayout {
         let attributed = NSMutableAttributedString(string:text)
         var substituted = false
         if let runs, !TextStyleRun.validate(runs,for:text) { throw NoteError.invalid("文字格式区段无效") }
+        // Keep the resolved fonts in UTF-16 run order for paragraph metrics.
+        // This also preserves font substitution on empty lines.
+        var fonts = [(end: Int, font: CTFont)]()
         var offset = 0
         for run in runs ?? [TextStyleRun(length:body.length,style:TextStyle())] {
             let style = run.style
@@ -55,18 +58,25 @@ public struct TextBoxLayout {
             else { attributes[NSAttributedString.Key(kCTForegroundColorAttributeName as String)] = style.color(inheriting:.graphite) }
             attributed.setAttributes(attributes,range:NSRange(location:offset,length:run.length))
             offset += run.length
+            fonts.append((offset, font))
         }
         substitutedFont = runs != nil && substituted
         var result = [(CTLine,CGFloat)](), top:CGFloat = 4
+        var firstRun = 0
         for range in Self.paragraphRanges(in:body) {
             let string = attributed.attributedSubstring(from:range)
             let setter = CTTypesetterCreateWithAttributedString(string)
             let sample = range.length == 0 ? NSRange(location:min(range.location,body.length-1),length:1) : range
+            while firstRun < fonts.count, fonts[firstRun].end <= sample.location { firstRun += 1 }
+            guard firstRun < fonts.count else { throw NoteError.invalid("文字格式区段无效") }
+            let firstFont = fonts[firstRun].font
             var size = Self.fontSize
             if !natural, runs != nil {
-                size = 0
-                attributed.enumerateAttribute(fontKey,in:sample) { value,_,_ in
-                    if let value { size = max(size,CTFontGetSize(value as! CTFont)) }
+                size = CTFontGetSize(firstFont)
+                var i = firstRun
+                while i + 1 < fonts.count, fonts[i].end < NSMaxRange(sample) {
+                    i += 1
+                    size = max(size, CTFontGetSize(fonts[i].font))
                 }
             }
             let ratio = runs == nil ? 1 : size/Self.fontSize
@@ -75,8 +85,7 @@ public struct TextBoxLayout {
                     var ascent:CGFloat = 0, descent:CGFloat = 0, leading:CGFloat = 0
                     _ = CTLineGetTypographicBounds(line,&ascent,&descent,&leading)
                     if ascent+descent == 0 {
-                        let font = attributed.attribute(fontKey,at:sample.location,effectiveRange:nil) as! CTFont
-                        ascent = CTFontGetAscent(font); descent = CTFontGetDescent(font); leading = CTFontGetLeading(font)
+                        ascent = CTFontGetAscent(firstFont); descent = CTFontGetDescent(firstFont); leading = CTFontGetLeading(firstFont)
                     }
                     result.append((line,top+ascent))
                     top += ascent+descent+max(0,leading)

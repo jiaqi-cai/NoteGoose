@@ -55,6 +55,14 @@ final class InkSaveQueueTests: XCTestCase {
         }
     }
 
+    private func damagingAppender(_ journal: InkJournal, root: URL, id: UUID) -> InkSaveQueue.Append {
+        { items in
+            try await journal.append(items)
+            let db = try Database(root.appendingPathComponent("ink-journal.sqlite"))
+            try db.run("UPDATE ink SET payload=x'00' WHERE stroke=? AND quarantine IS NULL", [.text(id.uuidString)])
+        }
+    }
+
     func testSuspendedFilePublicationDoesNotBlockAnotherCommitAndCoalescesRequests() async throws {
         let root = try NativePackage.directory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -177,6 +185,10 @@ final class InkSaveQueueTests: XCTestCase {
         let count = try db.query("SELECT count(*) FROM ink WHERE quarantine IS NOT NULL") { sqlite3_column_int($0,0) }
         XCTAssertEqual(count, [2])
         XCTAssertFalse(queue.storageFull)
+        XCTAssertEqual(queue.quarantinedCount, 2)
+        let recovery = await queue.recoveryInk(for: note.id)
+        XCTAssertEqual(recovery.items.map(\.stroke), [invalid.stroke])
+        XCTAssertTrue(recovery.isPartial, "The corrupt payload has no verified copy")
     }
 
     func testTrashSurvivesRestartWithoutBlockingOtherNotebooks() async throws {
@@ -254,6 +266,10 @@ final class InkSaveQueueTests: XCTestCase {
         XCTAssertEqual(restored, [item.stroke])
         let quarantined = try db.query("SELECT count(*) FROM ink WHERE quarantine IS NOT NULL") { sqlite3_column_int($0,0) }
         XCTAssertEqual(quarantined, [1])
+        XCTAssertEqual(queue.quarantinedCount, 0, "The healthy re-append was already committed")
+        let cold = InkSaveQueue(store: try NotebookStore(root: root))
+        await cold.replay()
+        XCTAssertEqual(cold.quarantinedCount, 0)
     }
 
     func testRestoringInAnotherWindowImmediatelyResumesTheDeferredStroke() async throws {
@@ -310,5 +326,372 @@ final class InkSaveQueueTests: XCTestCase {
         XCTAssertThrowsError(try db.run("INSERT INTO limited VALUES(zeroblob(1048576))")) { error in
             XCTAssertTrue(InkSaveQueue.isOutOfSpace(error))
         }
+    }
+
+    func testThirdCommitFailureWarnsAndSuccessfulRetryClearsHealth() async throws {
+        let root = try NativePackage.directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try NotebookStore(root: root)
+        let note = try await store.createBlank(title: "Delayed commit")
+        let journal = InkJournal(root: root), gate = SaveGate()
+        let item = try makeInk(note, 8)
+        try await journal.append([item])
+        let queue = InkSaveQueue(journal: journal, files: publisher(), commit: { items in
+            if await !gate.enter() { throw POSIXError(.EBUSY) }
+            return try await store.commitQueuedInk(items)
+        }, pause: { _ in try await Task.sleep(for: .seconds(120)) })
+        for attempt in 1...3 {
+            await queue.flush()
+            let actual = await gate.attempts
+            XCTAssertEqual(actual, attempt)
+            XCTAssertEqual(queue.health, attempt < 3 ? .healthy : .degraded(.journaled))
+        }
+        XCTAssertTrue(queue.atRiskDocuments.isEmpty)
+        let export = await queue.recoveryInk(for: note.id)
+        XCTAssertEqual(export.items.map(\.stroke), [item.stroke])
+        XCTAssertFalse(export.isPartial)
+        await gate.open()
+        await queue.flush()
+        XCTAssertEqual(queue.health, .healthy)
+        XCTAssertEqual(queue.unsaved, 0)
+        let finished = await queue.recoveryDocuments()
+        XCTAssertTrue(finished.isEmpty)
+    }
+
+    func testElapsedWarningRetainsMemoryOnlyInkAndScopesRecoveryToOneDocument() async throws {
+        let root = try NativePackage.directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try NotebookStore(root: root)
+        let a = try await store.createBlank(title: "In memory")
+        let b = try await store.createBlank(title: "In journal")
+        let journal = InkJournal(root: root), gate = SaveGate()
+        let first = try makeInk(a, 15), other = try makeInk(b, 25)
+        try await journal.append([other])
+        let queue = InkSaveQueue(journal: journal, files: publisher(), append: { items in
+            if await !gate.enter() { throw POSIXError(.EIO) }
+            try await journal.append(items)
+        }, commit: { try await store.commitQueuedInk($0) }, warningDelay: .milliseconds(25),
+           pause: { _ in try await Task.sleep(for: .seconds(120)) })
+        queue.enqueue(first)
+        try await eventually { queue.health == .degraded(.memoryOnly) }
+        let attempts = await gate.attempts
+        XCTAssertEqual(attempts, 1, "Elapsed-time warning must not depend on another attempt")
+        XCTAssertFalse(queue.storageFull)
+        XCTAssertEqual(queue.atRiskDocuments, [a.id])
+        let documents = await queue.recoveryDocuments()
+        let aExport = await queue.recoveryInk(for: a.id), bExport = await queue.recoveryInk(for: b.id)
+        XCTAssertEqual(documents, [a.id: 1, b.id: 1])
+        XCTAssertEqual(aExport.items.map(\.stroke), [first.stroke])
+        XCTAssertEqual(bExport.items.map(\.stroke), [other.stroke])
+        await gate.open()
+        await queue.flush()
+        XCTAssertTrue(queue.atRiskDocuments.isEmpty)
+        XCTAssertEqual(queue.health, .healthy)
+        XCTAssertEqual(queue.unsaved, 0)
+    }
+
+    func testSQLiteDiagnosticsDistinguishBusyAndDamageOnlyInQueue() throws {
+        XCTAssertNil(InkDatabaseFailure.classify(SQLITE_CORRUPT))
+        try InkDatabaseFailure.$reporting.withValue(true) {
+            for code in [SQLITE_BUSY, SQLITE_LOCKED, SQLITE_IOERR, SQLITE_CONSTRAINT, SQLITE_ERROR] {
+                let failure = try XCTUnwrap(InkDatabaseFailure.classify(code))
+                XCTAssertEqual(failure.code, code)
+                XCTAssertFalse(failure.requiresAttention)
+            }
+            for code in [SQLITE_CORRUPT, SQLITE_NOTADB, SQLITE_FORMAT, SQLITE_SCHEMA, SQLITE_ERROR] {
+                let failure = try XCTUnwrap(InkDatabaseFailure.classify(code, preparing: true))
+                XCTAssertEqual(failure.code, code)
+                XCTAssertTrue(failure.requiresAttention)
+            }
+        }
+    }
+
+    func testMalformedSQLiteDatabaseWarnsImmediatelyOnlyInsideTheSaveQueue() async throws {
+        let root = try NativePackage.directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try NotebookStore(root: root)
+        let note = try await store.createBlank(title: "Corruption")
+        let journal = InkJournal(root: root), gate = SaveGate()
+        try await journal.append([makeInk(note, 10)])
+        let malformed = root.appendingPathComponent("broken.sqlite")
+        try Data(repeating: 42, count: 1024).write(to: malformed)
+        XCTAssertThrowsError(try Database(malformed).run("SELECT name FROM sqlite_master")) {
+            XCTAssertTrue($0 is NoteError)
+        }
+        let queue = InkSaveQueue(journal: journal, files: publisher(), commit: { items in
+            if await !gate.enter() { try Database(malformed).run("SELECT name FROM sqlite_master") }
+            return try await store.commitQueuedInk(items)
+        }, pause: { _ in try await Task.sleep(for: .seconds(120)) })
+        await queue.replay()
+        XCTAssertEqual(queue.health, .degraded(.journaled))
+        let attempts = await gate.attempts
+        XCTAssertEqual(attempts, 1)
+        await gate.open()
+        await queue.flush()
+        XCTAssertEqual(queue.health, .healthy)
+    }
+
+    func testWrongJournalSchemaAllowsAnEmergencyExportOfStaging() async throws {
+        let root = try NativePackage.directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try NotebookStore(root: root)
+        let note = try await store.createBlank(title: "Incompatible journal")
+        let journal = InkJournal(root: root)
+        let db = try Database(root.appendingPathComponent("ink-journal.sqlite"))
+        try db.run("CREATE TABLE ink (unexpected INTEGER)")
+        let queue = InkSaveQueue(journal: journal, files: publisher(),
+                                 commit: { try await store.commitQueuedInk($0) },
+                                 pause: { _ in try await Task.sleep(for: .seconds(120)) })
+        let item = try makeInk(note, 5)
+        queue.enqueue(item)
+        try await eventually { queue.health == .degraded(.memoryOnly) }
+        let export = await queue.recoveryInk(for: note.id)
+        XCTAssertTrue(export.isPartial)
+        XCTAssertEqual(export.items.map(\.stroke), [item.stroke])
+        XCTAssertEqual(queue.unsaved, 1)
+        try db.run("ALTER TABLE ink RENAME TO prior")
+        await queue.flush()
+        XCTAssertEqual(queue.health, .healthy)
+        XCTAssertEqual(queue.unsaved, 0)
+    }
+
+    func testRepeatedDamageHasOneVerifiedRecoveryAfterRestartAndNoWarningAfterRepair() async throws {
+        let root = try NativePackage.directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try NotebookStore(root: root)
+        let note = try await store.createBlank(title: "Repeated damage")
+        let journal = InkJournal(root: root)
+        let item = try makeInk(note, 18), good = try makeInk(note, 28)
+        let queue = InkSaveQueue(journal: journal, files: publisher(),
+            append: damagingAppender(journal, root: root, id: item.stroke.id),
+            commit: { try await store.commitQueuedInk($0) })
+        queue.enqueue(item)
+        queue.enqueue(good)
+        try await eventually { queue.quarantinedCount == 1 && queue.unsaved == 0 }
+        await queue.flush()
+        let db = try Database(root.appendingPathComponent("ink-journal.sqlite"))
+        let ids = try db.query("SELECT stroke FROM ink WHERE quarantine='recovery-copy'") {
+            String(cString: sqlite3_column_text($0, 0))
+        }
+        XCTAssertEqual(ids, [item.stroke.id.uuidString, item.stroke.id.uuidString])
+        let saved = try await store.strokes(on: item.page.id)
+        XCTAssertEqual(saved, [good.stroke])
+        let cold = InkSaveQueue(store: try NotebookStore(root: root))
+        await cold.replay()
+        XCTAssertEqual(cold.quarantinedCount, 1)
+        let recovered = await cold.recoveryInk(for: note.id)
+        XCTAssertFalse(recovered.isPartial)
+        XCTAssertEqual(recovered.items.map(\.stroke), [item.stroke])
+        let other = await cold.recoveryInk(for: UUID())
+        XCTAssertTrue(other.items.isEmpty)
+        try await journal.append([item])
+        await cold.replay()
+        XCTAssertEqual(cold.quarantinedCount, 0)
+        let afterRepair = await cold.recoveryDocuments()
+        XCTAssertTrue(afterRepair.isEmpty)
+    }
+
+    func testFailedIsolationRetainsPreviewAndHealthyInkStillCommits() async throws {
+        let root = try NativePackage.directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try NotebookStore(root: root)
+        let note = try await store.createBlank(title: "Failed recovery write")
+        let journal = InkJournal(root: root), gate = SaveGate()
+        let item = try makeInk(note, 18), next = try makeInk(note, 32)
+        let queue = InkSaveQueue(journal: journal, files: publisher(),
+            append: damagingAppender(journal, root: root, id: item.stroke.id),
+            commit: { try await store.commitQueuedInk($0) },
+            isolate: { ink in
+                if await !gate.enter() { throw POSIXError(.ENOSPC) }
+                try await journal.isolate(ink)
+            }, pause: { try await gate.pause($0) })
+        queue.enqueue(item)
+        try await eventually { queue.storageFull && queue.health == .degraded(.memoryOnly) }
+        XCTAssertEqual(queue.atRiskDocuments, [note.id])
+        XCTAssertEqual(queue.quarantinedCount, 0, "The only good copy is still in memory")
+        XCTAssertEqual(queue.queuedInk(on: item.page.id), [item.stroke])
+        queue.enqueue(next)
+        try await eventually { try await store.strokes(on: item.page.id) == [next.stroke] && queue.unsaved == 1 }
+        let emergency = await queue.recoveryInk(for: note.id)
+        XCTAssertEqual(emergency.items.map(\.stroke), [item.stroke])
+        await gate.open()
+        try await eventually { queue.unsaved == 0 && queue.quarantinedCount == 1 && queue.health == .healthy }
+        XCTAssertFalse(queue.storageFull)
+        XCTAssertTrue(queue.atRiskDocuments.isEmpty)
+        let path = root.appendingPathComponent("InkRecovery").appendingPathComponent(item.stroke.id.uuidString + ".ink")
+        try Data([0x25]).write(to: path, options: .atomic)
+        let incomplete = await queue.recoveryInk(for: note.id)
+        XCTAssertTrue(incomplete.isPartial)
+        XCTAssertTrue(incomplete.items.isEmpty, "Never export bytes from a damaged independent copy")
+    }
+
+    func testRecoveryExcludesCommittedAndUndoneCapturesButKeepsAnIDConflict() async throws {
+        let root = try NativePackage.directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try NotebookStore(root: root)
+        let note = try await store.createBlank(title: "Unacknowledged")
+        let saved = try makeInk(note, 15), undone = try makeInk(note, 28), pending = try makeInk(note, 38)
+        let conflict = PendingInk(page: saved.page, stroke: saved.stroke.recolored(.blue), document: note.id, stamp: nil)
+        _ = try await store.commitQueuedInk([saved, undone])
+        _ = try await store.edit(note, .undo)
+        let journal = InkJournal(root: root)
+        try await journal.append([saved, undone, conflict, pending])
+        let queue = InkSaveQueue(journal: journal, files: publisher(),
+                                 commit: { try await store.commitQueuedInk($0) })
+        let export = await queue.recoveryInk(for: note.id)
+        XCTAssertFalse(export.isPartial)
+        XCTAssertEqual(export.items.map(\.stroke), [conflict.stroke, pending.stroke])
+        let remaining = try await journal.read(after: 0, limit: 10)
+        XCTAssertEqual(remaining.records.count, 4, "Export must not consume journal rows")
+        await queue.replay()
+        try await journal.append([saved, undone])
+        let db = try Database(root.appendingPathComponent("ink-journal.sqlite"))
+        try db.run("UPDATE ink SET payload=x'00' WHERE stroke=?", [.text(undone.stroke.id.uuidString)])
+        await queue.replay()
+        XCTAssertEqual(queue.quarantinedCount, 1, "A damaged duplicate of an already saved stroke is not a new loss")
+        let later = await queue.recoveryInk(for: note.id)
+        XCTAssertFalse(later.isPartial)
+        XCTAssertEqual(later.items.map(\.stroke), [conflict.stroke])
+    }
+
+    func testEmergencyExportSurvivesAnUnreadableNotebookDatabase() async throws {
+        let base = try NativePackage.directory()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let store = try NotebookStore(root: base.appendingPathComponent("Source"))
+        let note = try await store.createBlank(title: "Unavailable database")
+        let item = try makeInk(note, 10)
+        try Data(repeating: 0x33, count: 4096).write(to: base.appendingPathComponent("notes.sqlite"))
+        let journal = InkJournal(root: base)
+        try await journal.append([item])
+        let queue = InkSaveQueue(journal: journal, files: publisher(), commit: { _ in
+            XCTFail("Recovery must not mutate the notebook")
+            return []
+        })
+        let export = await queue.recoveryInk(for: note.id)
+        XCTAssertTrue(export.isPartial)
+        XCTAssertEqual(export.items.map(\.stroke), [item.stroke])
+
+        // Even if an interrupted device write damaged the journal database
+        // itself, the independent copy must be discoverable after relaunch.
+        let damaged = base.appendingPathComponent("Separate", isDirectory: true)
+        try FileManager.default.createDirectory(at: damaged, withIntermediateDirectories: false)
+        try InkRecoveryStore(root: damaged).save(item)
+        let file = damaged.appendingPathComponent("ink-journal.sqlite")
+        try Data(repeating: 0x37, count: 4096).write(to: file)
+        let cold = InkSaveQueue(journal: InkJournal(root: damaged), files: publisher(),
+                                commit: { _ in XCTFail("Unexpected commit"); return [] },
+                                pause: { _ in try await Task.sleep(for: .seconds(120)) })
+        await cold.replay()
+        XCTAssertEqual(cold.quarantinedCount, 1)
+        let isolated = await cold.recoveryInk(for: note.id)
+        XCTAssertTrue(isolated.isPartial)
+        XCTAssertEqual(isolated.items.map(\.stroke), [item.stroke])
+        try Data().write(to: file, options: .atomic)
+        await cold.flush()
+        XCTAssertEqual(cold.health, .healthy)
+    }
+
+    func testCorruptStrokeIndexUsesVerifiedIdentityForLiveRepair() async throws {
+        let root = try NativePackage.directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try NotebookStore(root: root)
+        let note = try await store.createBlank(title: "Index damage")
+        let first = try makeInk(note, 10), next = try makeInk(note, 20), healthy = try makeInk(note, 35)
+        let journal = InkJournal(root: root)
+        let queue = InkSaveQueue(journal: journal, files: publisher(), append: { items in
+            try await journal.append(items)
+            let db = try Database(root.appendingPathComponent("ink-journal.sqlite"))
+            try db.run("UPDATE ink SET stroke='invalid' WHERE seq=1 AND quarantine IS NULL")
+            // A perfectly valid UUID belonging to an unrelated healthy stroke
+            // must not suppress the damaged stroke's rescue.
+            try db.run("UPDATE ink SET stroke=? WHERE seq=2 AND quarantine IS NULL", [.text(healthy.stroke.id.uuidString)])
+        }, commit: { try await store.commitQueuedInk($0) })
+        for item in [first, next, healthy] { queue.enqueue(item) }
+        try await eventually { queue.unsaved == 0 }
+        await queue.flush()
+        XCTAssertEqual(queue.health, .healthy)
+        XCTAssertEqual(queue.quarantinedCount, 0)
+        let stored = try await store.strokes(on: first.page.id)
+        XCTAssertEqual(stored.count, 3)
+        XCTAssertEqual(Set(stored.map(\.id)), [first.stroke.id, next.stroke.id, healthy.stroke.id])
+        let cold = InkSaveQueue(store: try NotebookStore(root: root))
+        await cold.replay()
+        XCTAssertEqual(cold.quarantinedCount, 0)
+        let exported = await cold.recoveryInk(for: note.id)
+        XCTAssertTrue(exported.items.isEmpty)
+    }
+
+    func testIsolatedIndexDamageKeepsVerifiedPayloadAvailableAcrossRestart() async throws {
+        let root = try NativePackage.directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try NotebookStore(root: root)
+        let note = try await store.createBlank(title: "Offline recovery")
+        let first = try makeInk(note, 10), next = try makeInk(note, 20)
+        let journal = InkJournal(root: root)
+        try await journal.append([first, next])
+        let db = try Database(root.appendingPathComponent("ink-journal.sqlite"))
+        try db.run("UPDATE ink SET stroke='invalid' WHERE seq=1")
+        try db.run("UPDATE ink SET stroke=? WHERE seq=2", [.text(UUID().uuidString)])
+        let batch = try await journal.read(after: 0, limit: 8)
+        XCTAssertEqual(batch.damaged, [first.stroke.id, next.stroke.id])
+        XCTAssertTrue(batch.records.isEmpty)
+        let cold = InkSaveQueue(store: try NotebookStore(root: root))
+        await cold.replay()
+        XCTAssertEqual(cold.quarantinedCount, 2)
+        let export = await cold.recoveryInk(for: note.id)
+        XCTAssertFalse(export.isPartial)
+        XCTAssertEqual(export.items.map(\.stroke), [first.stroke, next.stroke])
+        // A different process may finish one original save before this
+        // damaged index is scanned again. Count only the remaining capture.
+        _ = try await store.commitQueuedInk([first])
+        await cold.replay()
+        XCTAssertEqual(cold.quarantinedCount, 1)
+        let remaining = await cold.recoveryInk(for: note.id)
+        XCTAssertEqual(remaining.items, [next])
+    }
+
+    func testUnknownIndexAndUnreadablePayloadCannotStrandAMemoryPreview() async throws {
+        let root = try NativePackage.directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try NotebookStore(root: root)
+        let note = try await store.createBlank(title: "Unknown row")
+        let lost = try makeInk(note, 13), good = try makeInk(note, 32)
+        let journal = InkJournal(root: root)
+        let queue = InkSaveQueue(journal: journal, files: publisher(), append: { items in
+            try await journal.append(items)
+            let db = try Database(root.appendingPathComponent("ink-journal.sqlite"))
+            try db.run("UPDATE ink SET stroke='unknown',payload=x'00',digest=x'00' WHERE seq=1 AND quarantine IS NULL")
+        }, commit: { try await store.commitQueuedInk($0) })
+        queue.enqueue(lost)
+        queue.enqueue(good)
+        try await eventually { queue.unsaved == 0 }
+        await queue.flush()
+        let stored = try await store.strokes(on: lost.page.id)
+        XCTAssertEqual(stored.count, 2)
+        XCTAssertEqual(Set(stored.map(\.id)), [lost.stroke.id, good.stroke.id])
+        let export = await queue.recoveryInk(for: note.id)
+        XCTAssertTrue(export.items.isEmpty)
+        XCTAssertTrue(export.isPartial, "Do not claim a row with no verifiable identity was repaired")
+    }
+
+    func testDistinctRejectedCapturesWithTheSameIDSurviveRecoveryDeduplication() async throws {
+        let root = try NativePackage.directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try NotebookStore(root: root)
+        let note = try await store.createBlank(title: "Same ID")
+        let first = try makeInk(note, 8)
+        _ = try await store.commitQueuedInk([first])
+        let malformed = PendingInk(page: first.page, stroke: first.stroke.recording([Sample(Point(0, 0), -1)]),
+                                   document: first.document, stamp: nil)
+        let distinct = PendingInk(page: first.page, stroke: first.stroke.recolored(.blue),
+                                  document: first.document, stamp: nil)
+        let journal = InkJournal(root: root)
+        try await journal.append([malformed, malformed, distinct, distinct, first])
+        let cold = InkSaveQueue(store: try NotebookStore(root: root))
+        await cold.replay()
+        let export = await cold.recoveryInk(for: note.id)
+        XCTAssertEqual(export.items.map(\.stroke), [malformed.stroke, distinct.stroke])
+        let counts = await cold.recoveryDocuments()
+        XCTAssertEqual(counts, [note.id: 2])
     }
 }

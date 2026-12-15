@@ -399,7 +399,8 @@ private struct OutlineTable:UIViewControllerRepresentable {
         override func tableView(_ tableView:UITableView,numberOfRowsInSection section:Int)->Int { rows.count }
         override func tableView(_ tableView:UITableView,heightForRowAt indexPath:IndexPath)->CGFloat { rows[indexPath.row] }
         override func tableView(_ tableView:UITableView,cellForRowAt indexPath:IndexPath)->UITableViewCell {
-            let cell = tableView.dequeueReusableCell(withIdentifier:"heading",for:indexPath) as! OutlineCell
+            let cell = tableView.dequeueReusableCell(withIdentifier:"heading",for:indexPath) as? OutlineCell
+                ?? OutlineCell(style:.default,reuseIdentifier:"heading")
             guard let source else { return cell }
             let item = source.headings[indexPath.row]
             let page = item.pageID.flatMap { source.numbers[$0] }.map(String.init)

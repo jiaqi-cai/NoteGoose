@@ -108,10 +108,10 @@ final class InkFileMonitor {
     }
 
     private func receive() async {
-        let before = library?.active?.pages
+        let before = library?.active
         do {
             let pages = try await store.refreshExternalInkInBackground(document)
-            let after = try await store.notebook(document).pages
+            let after = try await store.notebook(document)
             guard active else { return }
             for page in pages { notify(page: page, geometry: false) }
             if before != after { notify(page: nil, geometry: true) }

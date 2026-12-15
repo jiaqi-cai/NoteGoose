@@ -45,6 +45,11 @@ private final class MarkerTextHold: UILongPressGestureRecognizer {
     }
 }
 
+// Keep the original typed image for compositing underneath translucent ink.
+private final class BackgroundTileLayer: CALayer {
+    var bitmap: CGImage? { didSet { contents = bitmap } }
+}
+
 private final class PageContact:UIGestureRecognizer {
     var contact:(()->Void)?
     override func touchesBegan(_ touches:Set<UITouch>,with event:UIEvent) {
@@ -336,13 +341,13 @@ final class PageSurface: UIView {
     private var boundPage: NotePage?
     private var boundURL: URL?
 
-    private let sourceOverview = CALayer()
+    private let sourceOverview = BackgroundTileLayer()
     private var overviewJob:Task<Void,Never>?
 
     /// Paper only: all editable content keeps its normal, independent z-order.
     private func showSourceWhileFilling(_ page:NotePage,url:URL) {
         guard sourceOverview.superlayer == nil, !desired.isEmpty, !tilesReady else { return }
-        if sourceOverview.contents != nil {
+        if sourceOverview.bitmap != nil {
             sourceOverview.frame = bounds
             backgroundTiles.insertSublayer(sourceOverview,at:0)
             refreshMarkers(dirty:bounds)
@@ -355,7 +360,7 @@ final class PageSurface: UIView {
                 guard let self, pageID == page.id, !tilesReady else { return }
                 let bitmap = try await Self.overviewRenderer.image(page:page,url:url,strokes:[],longestSide:512)
                 guard !Task.isCancelled, pageID == page.id else { return }
-                sourceOverview.contents = bitmap
+                sourceOverview.bitmap = bitmap
                 CATransaction.begin(); CATransaction.setDisableActions(true)
                 showSourceWhileFilling(page,url:url)
                 CATransaction.commit()
@@ -370,7 +375,7 @@ final class PageSurface: UIView {
 
     func discardSourceOverview() {
         finishSourceOverview()
-        sourceOverview.contents = nil
+        sourceOverview.bitmap = nil
     }
 
     func discardPreview() {
@@ -474,8 +479,8 @@ final class PageSurface: UIView {
             c.setLineWidth(ruling.lineWidth); c.setStrokeColor(PaperRuling.color)
             c.addPath(path); c.strokePath()
         }
-        for tile in backgroundTiles.sublayers ?? [] where tile.frame.intersects(rect) {
-            if let bitmap = tile.contents { UIImage(cgImage:bitmap as! CGImage).draw(in:tile.frame) }
+        for case let tile as BackgroundTileLayer in backgroundTiles.sublayers ?? [] where tile.frame.intersects(rect) {
+            if let bitmap = tile.bitmap { UIImage(cgImage:bitmap).draw(in:tile.frame) }
         }
         for (item,extent) in objects where extent.intersects(rect) {
             c.saveGState()
@@ -802,8 +807,8 @@ final class PageSurface: UIView {
                     let tile = try await renderer.tile(key,at:url)
                     guard !Task.isCancelled, let self, self.pageID == page.id, desired.contains(key) else { return }
                     CATransaction.begin(); CATransaction.setDisableActions(true)
-                    let layer = CALayer()
-                    layer.contents = tile; layer.frame = key.rect
+                    let layer = BackgroundTileLayer()
+                    layer.bitmap = tile; layer.frame = key.rect
                     // Old high density tiles may remain until the whole replacement set is ready.
                     backgroundTiles.addSublayer(layer); layers[key] = layer; jobs.removeValue(forKey: key)
                     refreshMarkers(dirty:key.rect)

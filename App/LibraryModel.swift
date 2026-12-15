@@ -10,6 +10,7 @@ import ExportEngine
 import ImageEngine
 import SearchEngine
 import InkEngine
+import InkSaving
 import EditorKit
 
 /// Shared by the SwiftUI reader and the browser's separate hosting controller.
@@ -273,7 +274,10 @@ final class LibraryModel: ObservableObject {
     var inkSession: LibraryInkSession?
     var inkSubscriptions = Set<AnyCancellable>()
     @Published var pendingFiles = Set<UUID>()
-    @Published var syncBlocked = Set<UUID>()
+    @Published var blockedReasons = [UUID: String]()
+    var syncBlocked: Dictionary<UUID, String>.Keys { blockedReasons.keys }
+    @Published var inkHealth = InkSaveQueue.Health.healthy
+    @Published var quarantinedInk = 0
     @Published var share: ShareItem?
     private(set) var passageReader: SourceTextReader?
     private(set) var store: NotebookStore? {
@@ -673,8 +677,14 @@ final class LibraryModel: ObservableObject {
     /// Export a complete independent archive. The system browser owns file
     /// management, so callers present this URL with the system share sheet
     /// instead of navigating a second library UI.
-    func createLibraryBackup() async -> ShareItem? {
-        guard let store, !working, active == nil else { return nil }
+    func createLibraryBackup(fromReader: Bool = false) async -> ShareItem? {
+        guard let store, !working, active == nil || fromReader else { return nil }
+        if fromReader {
+            guard await readerViewport?.finishInlineText() != false else { return nil }
+            readerViewport?.finishInput()
+            await flush()
+            guard self.store === store, !working else { return nil }
+        }
         working = true
         defer { working = false }
         guard unsaved == 0, await savePositions() else { return nil }
@@ -759,17 +769,21 @@ final class LibraryModel: ObservableObject {
         }
     }
 
-    private func sourcePermissions(_ note: Notebook,store: NotebookStore) async throws -> PDFPermissions {
+    private func sourcePermissions(_ note: Notebook, store: NotebookStore) async throws -> PDFPermissions {
+        try await withPDFPasswords { try await readSourcePermissions(note, store: store) }
+    }
+
+    /// A presented panel needs to host its own password challenge. Sending
+    /// a global browser request would dismiss that panel before it can share.
+    func readSourcePermissions(_ note: Notebook, store: NotebookStore) async throws -> PDFPermissions {
         let session = passwordSession
-        return try await withPDFPasswords {
-            try await Task.detached {
-                var rights = PDFPermissions.unrestricted
-                for hash in Set(note.pages.compactMap(note.hash(for:))) {
-                    rights = try rights.combined(with:PDFProtection.permissions(store.asset(hash),session:session))
-                }
-                return rights
-            }.value
-        }
+        return try await Task.detached {
+            var rights = PDFPermissions.unrestricted
+            for hash in Set(note.pages.compactMap(note.hash(for:))) {
+                rights = try rights.combined(with: PDFProtection.permissions(store.asset(hash), session: session))
+            }
+            return rights
+        }.value
     }
 
     @discardableResult func add(_ url: URL?) async -> Bool {

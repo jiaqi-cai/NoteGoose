@@ -2,7 +2,7 @@
 
 **Your notes should outlive the app.** You can read, edit and rebuild an individual notebook independently. You can also extract the original PDFs, stored images and audio, page order, text, stroke samples and vector outlines separately. A compatible implementation can do all of this without launching NoteGoose, contacting a server or obtaining a decryption key.
 
-This specification covers files written by NoteGoose 0.5.1 (build 10). The container signature uses version 1. Notebook manifests support versions 1 through 16. NoteGoose 0.5.1 uses SQLite schema 33 for notebook content and 3 for reading state. The bundled sample backup retains schemas 32 and 3. These versions are independent. Readers and writers should first verify the file signature, manifest version and resource digests. Start with a copy of your document.
+This specification covers files written by NoteGoose 0.5.2 (build 11). The container signature uses version 1. Notebook manifests support versions 1 through 16. NoteGoose 0.5.2 uses SQLite schema 33 for notebook content and 3 for reading state. The bundled sample backup retains schemas 32 and 3. These versions are independent. Readers and writers should first verify the file signature, manifest version and resource digests. Start with a copy of your document.
 
 [Ink, coordinates and SVG](docs/format/INK.md) · [Library backups, databases and queries](docs/format/BACKUP.md) · [Two hand-written JSON files](Examples/Hello/)
 
@@ -236,7 +236,7 @@ A greater visibility counter wins, then a greater hybrid logical time, then a gr
 
 ## Page structure
 
-NoteGoose 0.5.1 reads earlier notebooks and writes page history to v16 working packages. Older readers must reject v16. To render a notebook, follow the ordered pages in `document.pages` and the matching `page` entries. Never append pages from the recovery history to that list.
+NoteGoose 0.5.2 reads earlier notebooks and writes page history to v16 working packages. Older readers must reject v16. To render a notebook, follow the ordered pages in `document.pages` and the matching `page` entries. Never append pages from the recovery history to that list.
 
 The `pageStructure` reference points to a binary plist in `Objects/<sha256>`, outside the ordered entry stream. Verify its length and digest before use. If a transfer is incomplete, wait for the missing objects before merging or writing. A format 1 archive contains the following fields.
 
@@ -249,5 +249,9 @@ The `pageStructure` reference points to a binary plist in `Objects/<sha256>`, ou
 | `state?` | Merge state with a document UUID, clock, and maps of pages and deletions by UUID |
 
 The merge state tracks visibility, geometry, content and order separately. A register records a causal context and candidates identified by replica and sequence number. Concurrent candidates can coexist. A concurrent edit can keep a deleted page visible. A later deletion that observes the edit prevents an older package from bringing the page back. See `Packages/Persistence/PageStructure.swift` and `PageStructureMerge.swift` for the Swift types.
+
+The optional `state.metadata` dictionary contains separate `cover` and `outline` version vectors. Each records the document clock at the last edit to that field. Only compare these vectors for the same field and notebook. If two concurrent values differ, stop the merge. A page deletion can hide an outline or cover target. The published snapshot includes only reachable targets.
+
+Optional `initialCover` and `initialOutline` values are SHA-256 digests of the original unversioned fields. The Swift writer uses sorted-key JSON, sorting source sets and their page number sets before encoding. A missing field clock alone cannot establish that a differing value came from an older revision. A writer that cannot establish the shared baseline should preserve the input files and defer the merge. See `Packages/Persistence/DocumentMetadata.swift`.
 
 **Sharing a copy.** Deleted pages can retain writing and references to PDF or image resources. The working package may therefore contain more media than the current pages use. The Python extractor verifies the structure object and stores the original manifest in `manifest.plist`. Its editable JSON omits the merge fields and recovery-only entries. A new `.ngexport` omits this history and recovery-only media. Keep the original working package for synchronization. An original PDF can still include pages beyond the current selection.

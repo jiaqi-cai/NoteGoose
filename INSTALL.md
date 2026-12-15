@@ -43,7 +43,7 @@ Open NoteGoose again and [try your first notebook](README.md#your-first-notebook
 
 ## Renew or update
 
-> **Upgrading from 0.4.2 or earlier?** The working file format and local library schema changed in 0.5. Once a notebook has been saved as v16, NoteGoose 0.4.2 and earlier cannot open it. The update from 0.5 to 0.5.1 keeps the same format and schema.
+> **Upgrading from 0.4.2 or earlier?** The working file format and local library schema changed in 0.5. Once a notebook has been saved as v16, NoteGoose 0.4.2 and earlier cannot open it. Updating from 0.5 or 0.5.1 to 0.5.2 keeps the same format and library schema. Update all iPads that edit a shared notebook before resuming work.
 
 If you see a storage warning, keep NoteGoose open and free up space until the warning clears. Before an update, wait for the latest edits to appear on this iPad, then [back up your library](README.md#sharing-and-backups) and save the backup outside the NoteGoose folder. Keep a separate copy of any important files stored elsewhere. If you use two iPads, update both before editing the same iCloud Drive notebook.
 

@@ -12,6 +12,98 @@ import Persistence
 import XCTest
 
 final class PageIntegrityTests: XCTestCase {
+    private enum DeletedTargetCase { case published, unpublished, replaced }
+
+    private func cloudUndoTargets(_ scenario: DeletedTargetCase) async throws {
+        let root = try NativePackage.directory()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        let library = root.appendingPathComponent("A")
+        let a = try NotebookStore(root: library)
+        let blank = try await a.createBlank(title: "Targets")
+        let id = blank.id, first = blank.pages[0].id
+        let note = try await a.edit(blank, .insert(relativeTo: first, side: .after, template: .blank)).notebook
+        let last = note.pages[1].id
+        func headings(_ title: String, _ page: UUID) -> NotebookContents {
+            NotebookContents(headings: [NotebookHeading(title: title, depth: 0, pageID: page)], sources: [])
+        }
+        let original = headings("Restore on undo", last)
+        func setInitialTargets() async throws {
+            _ = try await a.edit(note, .editContents(page: last, before: nil, after: original))
+            try await a.perform(.setCover(id, page: last))
+        }
+        if scenario != .unpublished { try await setInitialTargets() }
+        let folder = root.appendingPathComponent("One/com~apple~CloudDocs")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let one = try await a.createWorkingFileInBackground(id, in: folder, external: true)
+        let two = root.appendingPathComponent("Two/com~apple~CloudDocs/" + one.lastPathComponent)
+        try fm.createDirectory(at: two.deletingLastPathComponent(), withIntermediateDirectories: true)
+        func deliver(_ from: URL, _ to: URL) throws {
+            if fm.fileExists(atPath: to.path) { try fm.removeItem(at: to) }
+            try fm.copyItem(at: from, to: to)
+        }
+        try deliver(one, two)
+        let b = try NotebookStore(root: root.appendingPathComponent("B"))
+        _ = try await b.openWorkingFile(two, external: true) { _ in [] }
+        if scenario == .unpublished { try await setInitialTargets() }
+        _ = try await a.edit(note, .delete(last))
+        _ = try await a.publishWorkingFile(id)
+        let removed = try NotebookFilePackage.read(one)
+        XCTAssertNil(removed.manifest.document.coverPageID)
+        XCTAssertFalse(removed.manifest.document.contents?.headings.contains { $0.pageID == last } == true)
+        let clean = try await a.hasUnpublishedEdits(id)
+        XCTAssertFalse(clean)
+        _ = try await a.publishWorkingFile(id)
+        XCTAssertEqual(try NotebookFilePackage.verifiedDigest(one), removed.digest)
+        try deliver(one, two)
+        _ = try await b.refreshExternalInkInBackground(id)
+        let remote = try await b.notebook(id)
+        XCTAssertEqual(remote.pages.map(\.id), [first])
+        let replacement = headings("Use instead", first)
+        let bookmark = ReadingBookmark(title: "Shared", point: Point(40, 40), alignment: Point(0.5, 0.5), zoom: 1)
+        _ = try await b.edit(remote, .updateBookmark(page: first, before: nil, after: bookmark))
+        if scenario == .replaced {
+            let current = try await b.notebook(id)
+            _ = try await b.edit(current, .editContents(page: first, before: current.contents, after: replacement))
+            try await b.perform(.setCover(id, page: first))
+        }
+        _ = try await b.publishWorkingFile(id)
+        try deliver(two, one)
+        _ = try await a.refreshExternalInkInBackground(id)
+
+        let restarted = try NotebookStore(root: library)
+        let before = try await restarted.openWorkingFile(one, external: true) { _ in [] }
+        let restored = try await restarted.edit(before, .undo).notebook
+        let expectedCover = scenario == .replaced ? first : last
+        let expectedOutline = scenario == .replaced ? replacement : original
+        XCTAssertEqual(restored.pages.map(\.id), [first, last])
+        XCTAssertEqual(restored.pages[0].bookmarks, [bookmark])
+        XCTAssertEqual(restored.coverPageID, expectedCover)
+        XCTAssertEqual(restored.contents, expectedOutline)
+        _ = try await restarted.publishWorkingFile(id)
+        try deliver(one, two)
+        _ = try await b.refreshExternalInkInBackground(id)
+        let after = try await b.notebook(id)
+        XCTAssertEqual(after, restored)
+        let fresh = try NotebookStore(root: root.appendingPathComponent("Reader"))
+        let reopened = try await fresh.openWorkingFile(two) { _ in [] }
+        XCTAssertEqual(reopened, restored)
+        let dirty = try await b.hasUnpublishedEdits(id)
+        XCTAssertFalse(dirty)
+    }
+
+    func testCloudDeletionKeepsCoverAndOutlineForColdUndo() async throws {
+        try await cloudUndoTargets(.published)
+    }
+
+    func testCloudDeletionKeepsUnpublishedTargetsAcrossRemoteBookmarkEdit() async throws {
+        try await cloudUndoTargets(.unpublished)
+    }
+
+    func testCloudUndoKeepsNewRemoteCoverAndOutline() async throws {
+        try await cloudUndoTargets(.replaced)
+    }
+
     // The fourth byte of an RGBX pixel and any row padding are unspecified.
     private func visibleRGB(_ image: CGImage) throws -> Data {
         let bytes = try XCTUnwrap(image.dataProvider?.data as Data?)
