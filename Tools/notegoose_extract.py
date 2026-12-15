@@ -176,6 +176,7 @@ def records(header, backup=False):
         if "inkClock" in header:
             check(type(header["inkClock"]) is bytes, "Invalid ink clock")
         if "pageInkClocks" in header:
+            check(header["version"] >= 14, "Per-page clock metadata requires manifest v14 or later")
             clocks = header["pageInkClocks"]
             check("inkClock" not in header and isinstance(clocks, dict)
                   and clocks.keys() <= set(ids) | {AUDIO_CLOCK}, "Invalid page clocks")

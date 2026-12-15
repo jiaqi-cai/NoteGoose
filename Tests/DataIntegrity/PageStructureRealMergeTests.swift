@@ -5,6 +5,7 @@ import ImageEngine
 import InkEngine
 import NativeDocumentIO
 import NativeDocumentReader
+import PDFEngine
 @testable import Persistence
 import XCTest
 
@@ -699,5 +700,232 @@ extension PageStructureRealMergeTests {
             let blocked = try await b.syncBlockedReason(for: id)
             XCTAssertNil(blocked)
         }
+    }
+}
+
+extension PageStructureRealMergeTests {
+    @MainActor
+    func testBlockedCloudReopensLocalInkEvenIfProviderGoesOffline() async throws {
+        let (root, a, b, book, one, two) = try await sharedV16()
+        defer { try? fm.removeItem(at: root) }
+        let home = root.appendingPathComponent("Home")
+        try fm.createDirectory(at: home, withIntermediateDirectories: true)
+        let id = book.id, p = book.pages[0].id
+        let rotated = try await a.edit(book, .rotatePage(page: p, clockwise: true)).notebook
+        try await a.saveWorkingFile(id)
+        let remoteInk = try mark(45)
+        try await b.append(remoteInk, to: p)
+        try await b.saveWorkingFile(id)
+        try copyFile(two, one)
+        let digest = try NotebookFilePackage.verifiedDigest(one)
+        do { _ = try await a.refreshExternalInk(id); XCTFail("Expected incompatibility") }
+        catch is SyncBlockedError { }
+        let stroke = try mark(70)
+        try await a.append(stroke, to: rotated.pages[0].id)
+        do { _ = try await a.publishAndCheck(id); XCTFail("Unexpected publication") }
+        catch is SyncBlockedError {}
+        let cold = try NotebookStore(root: root.appendingPathComponent("A"))
+        let local = try await cold.snapshot(id)
+        XCTAssertTrue(local.pages[0].strokes.contains(stroke))
+        let file = try await cold.workingFile(for: id)
+        let url = try XCTUnwrap(file)
+        for _ in 0..<2 {
+            let book = try await cold.openWorkingFile(url, preservingConflictsIn: home, external: true) { _ in [] }
+            XCTAssertEqual(book, rotated)
+            let paused = try await cold.pausedNotebook(id)
+            XCTAssertEqual(paused, rotated)
+        }
+        let after = try await cold.snapshot(id)
+        XCTAssertEqual(local.pages, after.pages)
+        XCTAssertEqual(try NotebookFilePackage.verifiedDigest(one), digest)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: home.path), [])
+        let copy = try NotebookStore(root: root.appendingPathComponent("Foreign"))
+        let seen = try await copy.openWorkingFile(one,external:true) { _ in [] }
+        let visible = try await copy.snapshot(seen.id)
+        XCTAssertTrue(visible.pages[0].strokes.contains(remoteInk))
+        XCTAssertFalse(visible.pages[0].strokes.contains(stroke))
+        try fm.moveItem(at: one, to: root.appendingPathComponent("Offline.notegoose"))
+        let offlineCatalog = try await cold.fileCatalog(in: home, includingExternal: true)
+        XCTAssertTrue(offlineCatalog.entries.contains { $0.id == id })
+        let offline = try await cold.pausedNotebook(id)
+        XCTAssertEqual(offline, rotated)
+        let more = try mark(95)
+        try await cold.append(more, to: p)
+        let reopened = try await cold.snapshot(id)
+        XCTAssertTrue(reopened.pages[0].strokes.contains(more))
+        let stillBlocked = try await cold.syncBlockedReason(for: id)
+        XCTAssertNotNil(stillBlocked)
+    }
+    func testOrdinaryProviderPreservesExistingConflictCopy() async throws {
+        let root = try NativePackage.directory()
+        defer { try? fm.removeItem(at: root) }
+        let home = root.appendingPathComponent("Home")
+        let first = root.appendingPathComponent("PlainOne"), second = root.appendingPathComponent("PlainTwo")
+        for x in [home, first, second] { try fm.createDirectory(at: x, withIntermediateDirectories: true) }
+        let a = try NotebookStore(root: root.appendingPathComponent("A"))
+        let b = try NotebookStore(root: root.appendingPathComponent("B"))
+        let doc = try await a.createBlank(title: "Plain")
+        let one = try await a.createWorkingFile(doc.id, in: first, external: true)
+        let two = second.appendingPathComponent(one.lastPathComponent)
+        try copyFile(one, two)
+        _ = try await b.openWorkingFile(two, external: true) { _ in [] }
+        let rotated = try await a.edit(doc, .rotatePage(page: doc.pages[0].id, clockwise: true)).notebook
+        let remoteInk = try mark(45)
+        try await b.append(remoteInk, to: doc.pages[0].id)
+        try await b.saveWorkingFile(doc.id)
+        try copyFile(two, one)
+        let digest = try NotebookFilePackage.verifiedDigest(one)
+        let cold = try NotebookStore(root: root.appendingPathComponent("A"))
+        let incoming = try await cold.openWorkingFile(one, preservingConflictsIn: home, external:true) { _ in [] }
+        XCTAssertNotEqual(incoming.id, doc.id)
+        let local = try await cold.snapshot(doc.id)
+        XCTAssertEqual(local.document, rotated)
+        let new = try await cold.snapshot(incoming.id)
+        XCTAssertTrue(new.pages[0].strokes.contains(where: { $0.raw == remoteInk.raw }))
+        let localLink = try await cold.workingFile(for: doc.id)
+        let copy = try XCTUnwrap(localLink)
+        XCTAssertTrue(copy.resolvingSymlinksInPath().path.hasPrefix(home.resolvingSymlinksInPath().path))
+        XCTAssertTrue(fm.fileExists(atPath: copy.path))
+        XCTAssertEqual(try NotebookFilePackage.verifiedDigest(one), digest)
+    }
+}
+
+extension PageStructureRealMergeTests {
+    private func divergedGeometry() async throws -> (URL, NotebookStore, Notebook, URL, Stroke) {
+        let (root, a, b, book, file, other) = try await sharedV16()
+        let page = book.pages[0].id
+        let rotated = try await a.edit(book, .rotatePage(page: page, clockwise: true)).notebook
+        try await a.saveWorkingFile(book.id)
+        let ink = try mark(98)
+        try await b.append(ink, to: page)
+        try await b.saveWorkingFile(book.id)
+        try copyFile(other, file)
+        do { _ = try await a.refreshExternalInk(book.id); XCTFail("Unsafe merge") }
+        catch is SyncBlockedError {}
+        return (root, a, rotated, file, ink)
+    }
+
+    func testConcurrentConflictCopiesAreIndependentAndRetryAfterInterruption() async throws {
+        let (root, a, book, file, remoteInk) = try await divergedGeometry()
+        defer { try? fm.removeItem(at: root) }
+        let home = root.appendingPathComponent("Home")
+        let digest = try NotebookFilePackage.verifiedDigest(file)
+        let id = book.id
+        let before = try await a.link(id)
+        XCTAssertEqual(before?.conflictDigest, digest)
+        do {
+            _ = try await NotebookStore.$beforeWorkingFileWrite.withValue({ throw CocoaError(.fileWriteUnknown) }) {
+                try await a.preserveConflict(id, in: home, allowsPDF: { _ in true }) { _ in [] }
+            }
+            XCTFail("Expected an interrupted file publication")
+        } catch CocoaError.fileWriteUnknown {}
+        let interrupted = try await a.catalog()
+        XCTAssertEqual(interrupted.entries.count, 2)
+        let cold = try NotebookStore(root: root.appendingPathComponent("A"))
+        async let one = a.preserveConflict(id, in: home, allowsPDF: { _ in true }) { _ in [] }
+        async let two = cold.preserveConflict(id, in: home, allowsPDF: { _ in true }) { _ in [] }
+        let (first, second) = try await (one, two)
+        let copy = try XCTUnwrap(first)
+        XCTAssertEqual(copy, second)
+        XCTAssertNotEqual(copy.id, id)
+        XCTAssertNotEqual(copy.pages[0].id, book.pages[0].id)
+        let copied = try await cold.snapshot(copy.id)
+        XCTAssertTrue(copied.pages[0].strokes.contains { $0.raw == remoteInk.raw })
+        let mine = try await cold.notebook(id)
+        XCTAssertEqual(mine, book)
+        let own = try await cold.link(id)
+        XCTAssertEqual(own?.digest, before?.digest)
+        XCTAssertEqual(own?.blocked, before?.blocked)
+        let files = try LocalDocuments.workingPackages(in: home)
+        XCTAssertEqual(files.count, 1)
+        let copyFile = try XCTUnwrap(files.first)
+        let written = try NotebookFilePackage.read(copyFile)
+        XCTAssertEqual(written.manifest.document.id, copy.id)
+        try NotebookFilePackage.verifyObjects(written, in: copyFile)
+        try await cold.append(mark(111), to: copy.pages[0].id)
+        try await cold.saveWorkingFile(copy.id)
+        let again = try await a.preserveConflict(id, in: home, allowsPDF: { _ in true }) { _ in [] }
+        XCTAssertEqual(again?.id, copy.id)
+        XCTAssertEqual(try LocalDocuments.workingPackages(in: home).count, 1)
+        XCTAssertEqual(try NotebookFilePackage.verifiedDigest(file), digest)
+        let final = try await a.catalog()
+        XCTAssertEqual(final.entries.count, 2)
+        try fm.removeItem(at: copyFile)
+        try await cold.pruneMissingWorkingFiles(in: home)
+        let deleted = try await cold.preserveConflict(id, in: home, allowsPDF: { _ in true }) { _ in [] }
+        XCTAssertNil(deleted)
+        XCTAssertTrue(try LocalDocuments.workingPackages(in: home).isEmpty)
+    }
+
+    func testConflictCopyRejectsDifferentDeliveryAndUnverifiedObjects() async throws {
+        let (root, a, book, file, _) = try await divergedGeometry()
+        defer { try? fm.removeItem(at: root) }
+        let home = root.appendingPathComponent("Home")
+        let replacement = try NotebookStore(root: root.appendingPathComponent("Replacement"))
+        let external = try await replacement.openWorkingFile(file, external: true) { _ in [] }
+        let saved = root.appendingPathComponent("Old.notegoose")
+        try fm.copyItem(at: file, to: saved)
+        try await replacement.append(mark(130), to: external.pages[0].id)
+        try await replacement.saveWorkingFile(external.id)
+        do {
+            _ = try await a.preserveConflict(book.id, in: home, allowsPDF: { _ in true }) { _ in [] }
+            XCTFail("A replacement cannot stand in for an earlier branch")
+        } catch CocoaError.fileReadNoSuchFile {}
+        try copyFile(saved, file)
+        let state = try NotebookFilePackage.read(file)
+        let entry = try XCTUnwrap(state.manifest.entries.first)
+        try Data([5]).write(to: try NotebookFilePackage.objects(file).appendingPathComponent(entry.sha256))
+        do {
+            _ = try await a.preserveConflict(book.id, in: home, allowsPDF: { _ in true }) { _ in [] }
+            XCTFail("Damaged objects must not produce a copy")
+        } catch {}
+        let catalog = try await a.catalog()
+        XCTAssertEqual(catalog.entries.count, 1)
+        let paused = try await a.pausedNotebook(book.id)
+        XCTAssertEqual(paused, book)
+    }
+}
+
+extension PageStructureRealMergeTests {
+    func testPDFConflictChecksCopyPermissionAgainAfterCrash() async throws {
+        let root = try NativePackage.directory()
+        defer { try? fm.removeItem(at: root) }
+        let home = root.appendingPathComponent("Home")
+        let pdf = root.appendingPathComponent("Sample.pdf")
+        var box = CGRect(x: 0, y: 0, width: 180, height: 240)
+        let writer = try XCTUnwrap(CGContext(pdf as CFURL, mediaBox: &box, nil))
+        writer.beginPDFPage(nil)
+        writer.fill(CGRect(x: 10, y: 10, width: 20, height: 20))
+        writer.endPDFPage()
+        writer.closePDF()
+        let a = try NotebookStore(root: root.appendingPathComponent("A"))
+        let b = try NotebookStore(root: root.appendingPathComponent("B"))
+        let book = try await a.importPDF(pdf) { try PDFSource.pages($0) }
+        let page = book.pages[0].id
+        let cloud = root.appendingPathComponent("com~apple~CloudDocs")
+        try fm.createDirectory(at: cloud, withIntermediateDirectories: true)
+        let file = try await a.createWorkingFile(book.id, in: cloud, external: true)
+        _ = try await b.openWorkingFile(file, external: true) { try PDFSource.pages($0) }
+        _ = try await a.edit(book, .rotatePage(page: page, clockwise: true))
+        try await b.append(mark(37), to: page)
+        try await b.saveWorkingFile(book.id)
+        do { try await a.saveWorkingFile(book.id); XCTFail("Expected geometry conflict") }
+        catch is SyncBlockedError {}
+        let denied = try await a.preserveConflict(book.id, in: home, allowsPDF: { _ in false }) { try PDFSource.pages($0) }
+        XCTAssertNil(denied)
+        do {
+            _ = try await NotebookStore.$beforeWorkingFileWrite.withValue({ throw CocoaError(.fileWriteUnknown) }) {
+                try await a.preserveConflict(book.id, in: home, allowsPDF: { _ in true }) { try PDFSource.pages($0) }
+            }
+            XCTFail("Expected interrupted publication")
+        } catch CocoaError.fileWriteUnknown {}
+        let cold = try NotebookStore(root: root.appendingPathComponent("A"))
+        let refused = try await cold.preserveConflict(book.id, in: home, allowsPDF: { _ in false }) { try PDFSource.pages($0) }
+        XCTAssertNil(refused)
+        XCTAssertTrue(try LocalDocuments.workingPackages(in: home).isEmpty)
+        let resumed = try await cold.preserveConflict(book.id, in: home, allowsPDF: { _ in true }) { try PDFSource.pages($0) }
+        XCTAssertNotNil(resumed)
+        XCTAssertEqual(resumed?.sourceHash, book.sourceHash)
+        XCTAssertEqual(try LocalDocuments.workingPackages(in: home).count, 1)
     }
 }

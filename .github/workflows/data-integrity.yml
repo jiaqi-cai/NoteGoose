@@ -1,6 +1,16 @@
 name: Data integrity
 
 on:
+  # A missing runner cannot be handled by a step inside the queued job.
+  workflow_dispatch:
+    inputs:
+      app_runner:
+        description: 'App runner (arm64 with Xcode 27.2 or 27.3 and an iPad simulator)'
+        type: choice
+        default: xcode-27
+        options:
+          - xcode-27
+          - macos-26
   push:
     branches: [main]
   pull_request:
@@ -17,37 +27,97 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Verify bundled Google Ink archives
+        run: shasum -a 256 -c Tools/GoogleInkWindow/SHA256SUMS.txt
       - name: Check concurrent ZIP extraction through the C API
         run: python3 -B Tools/check_zip_concurrency.py
-      - name: Run data integrity tests
+      - name: Run Release data integrity tests
         run: swift test -c release --filter DataIntegrityTests
-      - name: Check localized ZIP errors and format tools
+      - name: Check translations, ZIP errors and format tools
         run: python3 -B -m unittest discover -s Tools -p 'test_*.py'
 
-  app:
-    runs-on: xcode-27
-    timeout-minutes: 25
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+  debug:
+    runs-on: macos-26
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Build the app and thumbnail extension on Apple silicon
+      - name: Run Debug data integrity tests
+        run: swift test -c debug --filter DataIntegrityTests
+
+  app:
+    runs-on: ${{ inputs.app_runner == 'macos-26' && 'macos-26' || 'xcode-27' }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build Release, check extracted translations and run the iPad smoke tests
         shell: bash
         run: |
           set -euo pipefail
-          test "$(uname -m)" = arm64
-          xcodebuild -version
-          test "$(xcrun --sdk iphonesimulator --show-sdk-version)" = 27.2
-          xcrun lipo -verify_arch arm64 Vendor/GoogleInkWindow.xcframework/ios-arm64-simulator/GoogleInkWindow.framework/GoogleInkWindow
-          ipad=$(xcrun simctl list devices available --json | python3 -c '
+          if [[ "$(uname -m)" != arm64 ]]; then
+            echo "::error::The bundled simulator frameworks require an arm64 runner."
+            exit 1
+          fi
+          selected=""
+          for developer in /Applications/Xcode_27.2.app/Contents/Developer /Applications/Xcode*.app/Contents/Developer; do
+            [[ -x "$developer/usr/bin/xcodebuild" ]] || continue
+            export DEVELOPER_DIR="$developer"
+            echo "Checking $DEVELOPER_DIR"
+            version=$(xcodebuild -version) || continue
+            echo "$version"
+            sdk=$(xcrun --sdk iphonesimulator --show-sdk-version) || continue
+            [[ "$sdk" == 27.2 || "$sdk" == 27.3 ]] || continue
+            grep -Fxq "Xcode $sdk" <<< "$version" || continue
+            # A newer SDK can build for the previous iPad runtime. Check the
+            # installed runtimes separately before committing to this Xcode.
+            pair=$(xcrun simctl list runtimes --json | python3 -c '
           import json, sys
-          devices = json.load(sys.stdin)["devices"]["com.apple.CoreSimulator.SimRuntime.iOS-27-2"]
-          print(next(d["udid"] for d in devices if d["name"].startswith("iPad") and d["isAvailable"]))')
+          runtimes = json.load(sys.stdin)["runtimes"]
+          for version in dict.fromkeys([sys.argv[1], "27.2"]):
+              runtime = "com.apple.CoreSimulator.SimRuntime.iOS-" + version.replace(".", "-")
+              models = [d for r in runtimes if r["identifier"] == runtime and r["isAvailable"]
+                        for d in r["supportedDeviceTypes"] if d["name"].startswith("iPad")]
+              if models:
+                  model = next((d for d in models if d["name"] == "iPad (A16)"), models[0])
+                  print(runtime, model["identifier"])
+                  break
+          else:
+              sys.exit("No compatible iPad runtime for SDK " + sys.argv[1])' "$sdk") || continue
+            read -r runtime type <<< "$pair"
+            selected="$developer"
+            break
+          done
+          if [[ -z "$selected" ]]; then
+            echo "::error::Install Xcode 27.2 or 27.3 with its simulator SDK and a compatible iOS 27.2 or 27.3 iPad runtime."
+            exit 1
+          fi
+
+          echo "Using $selected with $runtime and $type"
+          xcrun lipo -verify_arch arm64 Vendor/GoogleInkWindow.xcframework/ios-arm64-simulator/GoogleInkWindow.framework/GoogleInkWindow
+          ipad=$(xcrun simctl create "NoteGoose-CI-$$" "$type" "$runtime")
+          trap 'xcrun simctl shutdown "$ipad" 2>/dev/null || true; xcrun simctl delete "$ipad"' EXIT
+
+          destination="platform=iOS Simulator,id=$ipad,arch=arm64"
           xcodebuild -project NoteGoose.xcodeproj -scheme NoteGoose \
-            -configuration Release -destination "platform=iOS Simulator,id=$ipad,arch=arm64" \
-            -derivedDataPath .build/Simulator -jobs 3 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO clean build
+            -configuration Release -destination "$destination" \
+            -derivedDataPath .build/Simulator -jobs 3 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO \
+            SWIFT_EMIT_LOC_STRINGS=YES clean build
           app=.build/Simulator/Build/Products/Release-iphonesimulator/NoteGoose.app
           xcrun lipo -verify_arch arm64 "$app/NoteGoose"
           xcrun lipo -verify_arch arm64 "$app/PlugIns/NoteGooseThumbnail.appex/NoteGooseThumbnail"
+          python3 -B Tools/check_localization.py --app "$app" --intermediates .build/Simulator/Build/Intermediates.noindex
+
+          # The app and the tests must use the same new simulator. Never reuse a user library.
+          xcrun simctl bootstatus "$ipad" -b
+          xcrun simctl install "$ipad" "$app"
+          xcodebuild test -project Tools/SimulatorSmoke/UISmoke.xcodeproj -scheme UISmoke \
+            -destination "$destination" -parallel-testing-enabled NO -jobs 3 \
+            -derivedDataPath .build/UI -resultBundlePath .build/UI.xcresult
+          xcrun xcresulttool get test-results summary --path .build/UI.xcresult | python3 -c '
+          import json, sys
+          summary = json.load(sys.stdin)
+          if summary["passedTests"] < 2 or summary["skippedTests"] or summary["failedTests"]:
+              sys.exit("Expected the handwriting and document UI tests to pass without skips.")'

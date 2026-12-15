@@ -29,12 +29,18 @@ public final class InkSaveQueue {
     public let committed = PassthroughSubject<Change, Never>()
     @Published public private(set) var unsaved = 0
     @Published public private(set) var storageFull = false
+    /// Inhibit starting new strokes only. A stroke already in flight must
+    /// still reach enqueue even if this changes before the user lifts the pen.
+    @Published public private(set) var capturePaused = false
     @Published public private(set) var health = Health.healthy
     @Published public private(set) var quarantinedCount = 0
     @Published public private(set) var atRiskDocuments = Set<UUID>()
 
     private let journal: InkJournal
     private let append: Append
+    private let appendEmergency: Append
+    private let reclaimSpace: (@Sendable () async -> Void)?
+    private var reclaimedSpace = false
     private let commit: Commit
     private let pause: Pause
     private let isolate: Isolate
@@ -63,24 +69,28 @@ public final class InkSaveQueue {
     private var quarantined = Set<String>()
     private var checkQuarantine = true
     private var scanAgain = false
+    private var readBlocked = false
     private var rewind = false
     private static let batchSize = 32
     private static let logger = Logger(subsystem: "io.github.jiaqi-cai.NoteGoose", category: "InkSaving")
 
-    public convenience init(store: NotebookStore) {
+    public convenience init(store: NotebookStore, reclaimSpace: (@Sendable () async -> Void)? = nil) {
         self.init(journal: InkJournal(root: store.root), files: InkPublicationQueue(store: store),
-                  commit: { try await store.commitQueuedInk($0) })
+                  commit: { try await store.commitQueuedInk($0) }, reclaimSpace: reclaimSpace)
         restoreSubscription = NotificationCenter.default.publisher(for: NotebookStore.didRestoreNotebook)
             .filter { ($0.object as? URL) == store.root }
             .sink { [weak self] _ in Task { @MainActor in await self?.replay() } }
     }
 
     init(journal: InkJournal, files: InkPublicationQueue, append: Append? = nil, commit: @escaping Commit,
-         isolate: Isolate? = nil, warningDelay: Duration = .seconds(60),
+         isolate: Isolate? = nil, appendEmergency: Append? = nil,
+         reclaimSpace: (@Sendable () async -> Void)? = nil, warningDelay: Duration = .seconds(60),
          pause: @escaping Pause = { try await Task.sleep(for: $0) }) {
         self.files = files
         self.journal = journal
         self.append = append ?? { try await journal.append($0) }
+        self.appendEmergency = appendEmergency ?? { try await journal.appendEmergency($0) }
+        self.reclaimSpace = reclaimSpace
         self.commit = commit
         self.pause = pause
         self.isolate = isolate ?? { try await journal.isolate($0) }
@@ -126,6 +136,7 @@ public final class InkSaveQueue {
         staging.append(item)
         unsaved = pending.count
         if !atRiskDocuments.contains(item.document) { atRiskDocuments.insert(item.document) }
+        refreshCapturePause()
         startWriter()
     }
 
@@ -152,6 +163,36 @@ public final class InkSaveQueue {
         await flush()
     }
 
+    /// One bounded reclamation attempt per incident, off the main actor. Only
+    /// declare the capture volatile after both durable paths have failed.
+    private func attempt(_ write: Append, _ batch: [PendingInk]) async throws {
+        do { try await write(batch) }
+        catch {
+            guard !reclaimedSpace, let reclaimSpace, Self.isOutOfSpace(error) else { throw error }
+            reclaimedSpace = true
+            await reclaimSpace()
+            try await write(batch)
+        }
+    }
+
+    private func persist(_ batch: [PendingInk]) async throws {
+        // Keep appending behind the existing emergency tail until it drains,
+        // so a transient SQLite recovery cannot reorder consecutive strokes.
+        let emergencyFirst = await journal.hasEmergencyBacklog()
+        do {
+            try await attempt(emergencyFirst ? appendEmergency : append, batch)
+            if !emergencyFirst { reclaimedSpace = false }
+        } catch let first {
+            do {
+                try await attempt(emergencyFirst ? append : appendEmergency, batch)
+                if emergencyFirst { reclaimedSpace = false }
+            } catch {
+                if Self.isOutOfSpace(error) { throw error }
+                throw first
+            }
+        }
+    }
+
     private func startWriter() {
         guard writing == nil, retries[.write] == nil, !staging.isEmpty else { return }
         writing = Task {
@@ -159,7 +200,7 @@ public final class InkSaveQueue {
             while !staging.isEmpty {
                 let batch = Array(staging.prefix(Self.batchSize))
                 do {
-                    try await InkDatabaseFailure.$reporting.withValue(true) { try await append(batch) }
+                    try await InkDatabaseFailure.$reporting.withValue(true) { try await persist(batch) }
                 } catch {
                     failed(.write, error)
                     return
@@ -167,6 +208,10 @@ public final class InkSaveQueue {
                 staging.removeFirst(batch.count)
                 refreshRisk()
                 succeeded(.write)
+                // An unreadable SQLite journal may already be in backoff.
+                // Newly verified emergency files can make progress now.
+                // Leave a notebook transaction's own backoff untouched.
+                if readBlocked { retries.removeValue(forKey: .commit)?.cancel() }
                 requestDrain()
             }
         }
@@ -183,11 +228,22 @@ public final class InkSaveQueue {
             do {
                 while scanAgain {
                     scanAgain = false
-                    if rewind { cursor = 0; rewind = false }
-                    let batch = try await InkDatabaseFailure.$reporting.withValue(true) {
-                        try await journal.read(after: cursor, limit: Self.batchSize)
+                    if rewind {
+                        cursor = 0
+                        rewind = false
+                        await journal.rewindEmergency()
                     }
-                    guard batch.lastSequence > cursor else {
+                    let batch: InkJournal.Batch
+                    do {
+                        batch = try await InkDatabaseFailure.$reporting.withValue(true) {
+                            try await journal.readPending(after: cursor, limit: Self.batchSize)
+                        }
+                        readBlocked = false
+                    } catch {
+                        readBlocked = true
+                        throw error
+                    }
+                    guard batch.emergency || batch.lastSequence > cursor else {
                         if checkOrphans, !scanAgain {
                             checkOrphans = false
                             // If neither the payload nor the index identified a
@@ -209,7 +265,7 @@ public final class InkSaveQueue {
                         recoverDamaged(batch.damaged.subtracting(items.map { $0.stroke.id }))
                     }
                     if records.isEmpty {
-                        cursor = batch.lastSequence
+                        if !batch.emergency { cursor = batch.lastSequence }
                         scanAgain = true
                         continue
                     }
@@ -238,7 +294,7 @@ public final class InkSaveQueue {
                         try await journal.acknowledge(records, results: results)
                     }
                     if changed { checkQuarantine = true }
-                    cursor = batch.lastSequence
+                    if !batch.emergency { cursor = batch.lastSequence }
                     if results.contains(.trashed) { scheduleTrashRetry() }
                     scanAgain = true
                 }
@@ -324,6 +380,38 @@ public final class InkSaveQueue {
         var documents = Set(staging.map(\.document))
         documents.formUnion(awaitingIsolation.values.map(\.document))
         if atRiskDocuments != documents { atRiskDocuments = documents }
+        refreshCapturePause()
+    }
+
+    /// Only count captures that lack a durable copy on a failed write path.
+    /// Neither a slow but functioning writer nor a blocked notebook commit
+    /// is evidence of lost protection. Stay paused until all staging drains.
+    private func refreshCapturePause() {
+        if capturePaused {
+            if staging.isEmpty && awaitingIsolation.isEmpty { capturePaused = false }
+            return
+        }
+        let failedWrite = failures[.write] != nil
+        let failedIsolation = failures[.isolation] != nil
+        guard failedWrite || failedIsolation else { return }
+        let count = (failedWrite ? staging.count : 0) + (failedIsolation ? awaitingIsolation.count : 0)
+        if count >= 512 { capturePaused = true; return }
+        var budget = 16 * 1024 * 1024
+        func exhausted(_ item: PendingInk) -> Bool {
+            let stroke = item.stroke
+            budget -= stroke.raw.count * MemoryLayout<Sample>.stride
+            budget -= (stroke.outline.count + stroke.center.count) * MemoryLayout<Point>.stride
+            budget -= (stroke.highlightGlyphs?.count ?? 0) * MemoryLayout<HighlightGlyph>.stride
+            for contour in stroke.additionalContours ?? [] {
+                budget -= contour.count * MemoryLayout<Point>.stride
+                if budget <= 0 { return true }
+            }
+            return budget <= 0
+        }
+        if (failedWrite && staging.contains(where: exhausted)) ||
+            (failedIsolation && awaitingIsolation.values.contains(where: exhausted)) {
+            capturePaused = true
+        }
     }
 
     private func updateHealth() {
@@ -367,6 +455,7 @@ public final class InkSaveQueue {
             Self.logger.error("Ink \(stage.rawValue, privacy: .public) incident=\(failure.incident, privacy: .public) \(kind, privacy: .public)=\(code, privacy: .public) attempts=\(failure.attempts, privacy: .public) full=\(failure.full, privacy: .public)")
         }
         failures[stage] = failure
+        refreshCapturePause()
         updateHealth()
         let delay = min(30, 1 << min(5, failure.attempts - 1))
         // A retry owns the queue even if its last window closes.

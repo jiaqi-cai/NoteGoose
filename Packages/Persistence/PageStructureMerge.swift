@@ -242,7 +242,7 @@ struct SyncDocumentState: Codable, Equatable {
                     peer.visibility.candidates.contains(where: { $0.dot == repaired }) ||
                     peer.hasDeleteHistory && !peer.visibility.context.contains(repaired) &&
                     page.visibility.candidates.contains(where: { $0.dot == repaired }) {
-                    throw SyncBlockedError("旧版搬页记录与删除历史冲突，已保留两端文稿")
+                    throw SyncBlockedError("旧版搬页记录与删除历史冲突，已保留两端文稿", preservesBranch: true)
                 }
             }
         }
@@ -254,7 +254,7 @@ struct SyncDocumentState: Codable, Equatable {
             if !current.deletedAtClock.isLater(than: incoming.deletedAtClock),
                !incoming.deletedAtClock.isLater(than: current.deletedAtClock),
                current.recovery != incoming.recovery || Set(current.resources) != Set(incoming.resources) {
-                throw SyncBlockedError("同一页的删除恢复记录存在冲突，已保留两端文稿")
+                throw SyncBlockedError("同一页的删除恢复记录存在冲突，已保留两端文稿", preservesBranch: true)
             }
         }
         return merged(with: other)

@@ -11,11 +11,13 @@ package actor InkJournal {
     package struct Record: Sendable {
         package let sequence: Int64
         package let ink: PendingInk
+        var emergencyFile: URL? = nil
     }
 
     private let url: URL
     private let notes: URL
     private let recovery: InkRecoveryStore
+    private var emergency: InkEmergencyLog
     private static let logger = Logger(subsystem: "io.github.jiaqi-cai.NoteGoose", category: "InkJournal")
     private var connection: Database?
 
@@ -23,6 +25,7 @@ package actor InkJournal {
         url = root.appendingPathComponent("ink-journal.sqlite")
         notes = root.appendingPathComponent("notes.sqlite")
         recovery = InkRecoveryStore(root: root)
+        emergency = InkEmergencyLog(root: root)
     }
 
     private func open() throws -> Database {
@@ -65,6 +68,33 @@ package actor InkJournal {
         package let damaged: Set<UUID>
         package let hasDamage: Bool
         package let lastSequence: Int64
+        package var emergency = false
+    }
+
+    package func rewindEmergency() { emergency.rewind() }
+
+    package func hasEmergencyBacklog() -> Bool {
+        // A damaged emergency folder must not preclude ordinary journaling.
+        (try? emergency.hasPending()) == true
+    }
+
+    package func appendEmergency(_ items: [PendingInk]) throws {
+        try emergency.append(items)
+    }
+
+    /// Drain the older SQLite prefix before the emergency tail. If the
+    /// SQLite file itself cannot be opened, still replay verified files.
+    package func readPending(after cursor: Int64, limit: Int) throws -> Batch {
+        let normal: Batch
+        do {
+            normal = try read(after: cursor, limit: limit)
+        } catch {
+            if let batch = try emergency.read(limit: limit) { return batch }
+            throw error
+        }
+        if normal.lastSequence > cursor { return normal }
+        if let batch = try emergency.read(limit: limit) { return batch }
+        return normal
     }
 
     private static func verified(_ data: Data, _ hash: Data) -> PendingInk? {
@@ -120,6 +150,9 @@ package actor InkJournal {
     @discardableResult
     package func acknowledge(_ records: [Record], results: [QueuedInkResult]) throws -> Bool {
         precondition(records.count == results.count)
+        if records.first?.emergencyFile != nil {
+            return try emergency.acknowledge(records, results: results)
+        }
         let db = try open()
         return try db.transaction {
             var changed = false
@@ -179,6 +212,19 @@ package actor InkJournal {
         } catch {
             complete = false
             Self.logger.error("Unable to enumerate independent recovery copies")
+        }
+        do {
+            let files = try emergency.quarantineIDs()
+            ids.formUnion(files.rejected)
+            if !files.damaged.isEmpty {
+                do {
+                    let receipts = try Database(notes, readOnly: true, create: false)
+                    for id in files.damaged where try !Self.hasReceipt(id, in: receipts) { ids.insert(id) }
+                } catch { ids.formUnion(files.damaged) }
+            }
+        } catch {
+            complete = false
+            Self.logger.error("Unable to enumerate quarantined emergency files")
         }
         return (ids, complete)
     }
@@ -253,6 +299,11 @@ package actor InkJournal {
         } catch {
             snapshot.unreadable = true
             Self.logger.error("Unable to list independent recovery copies")
+        }
+        do { try emergency.include(in: &snapshot) }
+        catch {
+            snapshot.unreadable = true
+            Self.logger.error("Unable to inspect emergency log")
         }
         snapshot.items.append(contentsOf: memory)
         if !snapshot.items.isEmpty || !snapshot.damaged.isEmpty {

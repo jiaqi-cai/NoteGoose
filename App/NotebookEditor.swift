@@ -230,7 +230,7 @@ struct NotebookEditor: View {
     @AppStorage(ReaderPreferences.nightPaper) private var nightReading = false
     private var activeSpread:PageSpread { singlePage ? spread : .individual }
     private var darkPaper: Bool { readOnly && nightReading }
-    private var readOnly: Bool { prefersReadOnly || !library.permissions.editable }
+    private var readOnly: Bool { prefersReadOnly || !library.permissions.editable || library.inkCapturePaused }
     @Environment(\.openURL) private var openURL
     @State private var externalLink: URL?
     @State private var linkRequest: UUID?
@@ -465,7 +465,7 @@ struct NotebookEditor: View {
             pageLayers:readOnly ? nil : toggleLayerPanel,
             selectRegion:readOnly ? { selectingReadingRegion = true } : nil,
             fitWidth:{ viewport.view?.fitCurrentPage(entire:false) },fitHeight:{ viewport.view?.fitCurrentPageToHeight() },fitPage:{ viewport.view?.fitCurrentPage(entire:true) },
-            focus:$focusedCanvas,reading:library.permissions.editable ? Binding(get:{ readOnly },set:{ if $0 != readOnly { switchReadingMode() } }) : nil,pageDockRight:$pageDockRight,leftHanded:$leftHanded,canSearch:library.permissions.copy,canUndo:!readOnly && library.canUndoEdit,canRedo:!readOnly && library.canRedoEdit)
+            focus:$focusedCanvas,reading:library.permissions.editable && !library.inkCapturePaused ? Binding(get:{ readOnly },set:{ if $0 != readOnly { switchReadingMode() } }) : nil,pageDockRight:$pageDockRight,leftHanded:$leftHanded,canSearch:library.permissions.copy,canUndo:!readOnly && library.canUndoEdit,canRedo:!readOnly && library.canRedoEdit)
     }
 
     private func openNotebookPicker() {
@@ -932,45 +932,18 @@ struct NotebookEditor: View {
         }
     }
 
-    private func pageControls(width:CGFloat) -> some View {
-        let drag = DragGesture(minimumDistance:6,coordinateSpace:.named("page-dock-editor"))
-            .updating($pageDockTranslation) { value,state,_ in state = value.translation.width }
-            .onEnded { value in pageDockRight = value.location.x > width/2 }
-        let jump = { pageNumber = String(library.index+1); jumpSheet = true }
-        let vertical = scrollAxis == .vertical
-        let layout = vertical ? AnyLayout(VStackLayout(spacing:0)) : AnyLayout(HStackLayout(spacing:0))
-        return layout {
-            EditorIcon(title:String(localized: "上一页"),symbol:vertical ? "chevron.up" : "chevron.left") { turn(-1) }.disabled(activeSpread.range(containing:library.index,count:note.pages.count).lowerBound == 0)
-            Group {
-                if vertical {
-                    VStack(spacing:2) {
-                        Text(String(library.index+1)).font(.subheadline.weight(.semibold))
-                        Rectangle().fill(.secondary.opacity(0.4)).frame(width:18,height:1)
-                        Text(String(note.pages.count)).font(.body).foregroundStyle(.secondary)
-                    }
-                } else {
-                    HStack(alignment:.firstTextBaseline,spacing:3) {
-                        Text(String(library.index+1)).fontWeight(.semibold)
-                        Text("/").foregroundStyle(.secondary)
-                        Text(String(note.pages.count)).foregroundStyle(.secondary)
-                    }.font(.subheadline).padding(.horizontal,4)
-                }
-            }.monospacedDigit().fixedSize()
-             .frame(minWidth:44,minHeight:44).contentShape(Rectangle())
-                .gesture(drag.exclusively(before:TapGesture().onEnded { jump() }))
-                .accessibilityElement(children:.ignore).accessibilityAddTraits(.isButton)
-                .accessibilityAction { jump() }
-                .accessibilityAction(named:String(localized: "切换停靠侧")) { pageDockRight.toggle() }
-                .accessibilityHint("轻点跳页，拖动页码可将翻页栏停靠在另一侧")
-                .accessibilityIdentifier("primary-page-position").accessibilityLabel("跳转到页").accessibilityValue("\(library.index+1) / \(note.pages.count)")
-            EditorIcon(title:String(localized: "下一页"),symbol:vertical ? "chevron.down" : "chevron.right") { turn(1) }.disabled(activeSpread.range(containing:library.index,count:note.pages.count).upperBound == note.pages.count)
-            addPageButton
-            EditorIcon(title:String(localized: "页面管理"),symbol:"square.grid.3x3") { pageGrid = true }
-        }
+    private func pageControls(width: CGFloat) -> some View {
+        let range = activeSpread.range(containing: library.index, count: note.pages.count)
+        return EditorPageControls(width: width, index: library.index, count: note.pages.count,
+            vertical: scrollAxis == .vertical, atStart: range.lowerBound == 0, atEnd: range.upperBound == note.pages.count,
+            translation: $pageDockTranslation, onRight: $pageDockRight, turn: turn,
+            jump: { pageNumber = String(library.index + 1); jumpSheet = true },
+            showGrid: { pageGrid = true }, addPageButton: addPageButton)
     }
 
     private var documentSaveStatus: String {
-        library.saveStatus(for: note.id).label(saved: library.currentStrokeCount)
+        if library.inkCapturePaused { return String(localized: "书写已暂停，保存后自动恢复") }
+        return library.saveStatus(for: note.id).label(saved: library.currentStrokeCount)
     }
 
     @ViewBuilder private var contextualDock: some View {
@@ -1007,19 +980,7 @@ struct NotebookEditor: View {
             }
         }
         if tools.current == .ruler {
-            EditorGlassGroup {
-                HStack(spacing:6) {
-                    Image(systemName:"ruler")
-                    Slider(value:$rulerDegrees,in:-90...90,step:1).frame(width:108).accessibilityLabel("尺规角度")
-                    Menu {
-                        ForEach([-90,-60,-45,-30,0,30,45,60,90],id:\.self) { angle in
-                            Button("\(angle)°") { rulerDegrees = Double(angle) }
-                        }
-                    } label: { Text("\(Int(rulerDegrees))°").monospacedDigit().frame(minWidth:44,minHeight:44).contentShape(Rectangle()) }
-                    .accessibilityLabel("常用角度")
-                    EditorIcon(title:String(localized: "收起尺规"),symbol:"xmark") { activatePen() }
-                }.padding(.leading,10)
-            }
+            EditorRulerControls(rulerDegrees: $rulerDegrees, close: activatePen)
         }
         if tools.current == .pdfSelection {
             EditorGlassGroup {

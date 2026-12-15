@@ -195,6 +195,63 @@ final class PageStructureLegacyTests: XCTestCase {
         XCTAssertEqual(onB.pages.map(\.page.id), [first])
     }
 
+    func testTimedInsertPublishesSingleWriterAudioAndRemainsMergeable() async throws {
+        let root = try NativePackage.directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("com~apple~CloudDocs")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let a = try NotebookStore(root: root.appendingPathComponent("Local"))
+        let doc = try await a.createBlank(title: "OneWriter")
+        let page = doc.pages[0].id
+        let sound = try audioFixture(root)
+        _ = try await a.edit(doc, .attachAudio(page: page, clip: sound.clip), audio: sound)
+        let file = try await a.createWorkingFile(doc.id, in: folder, external: true)
+        let base = try NotebookFilePackage.read(file)
+        let stamp = AudioStamp(clip: sound.clip.id, offsetMS: 73)
+        _ = try await a.edit(doc, .insert(relativeTo: page, side: .after, template: .blank), time: stamp)
+        let local = try await a.snapshot(doc.id)
+        XCTAssertEqual(local.cues.count, 1)
+        // A pause written by an earlier build must recover too.
+        try await a.markSyncBlocked(doc.id, reason: "previous build")
+        try await a.saveWorkingFile(doc.id)
+        let saved = try NotebookFilePackage.read(file)
+        XCTAssertNotEqual(saved.digest, base.digest)
+        XCTAssertEqual(saved.manifest.cues, local.cues)
+        XCTAssertNotNil(saved.manifest.pageInkClocks?[NotebookStore.audioClockPage.uuidString])
+        try NotebookFilePackage.verifyObjects(saved, in: file)
+        let block = try await a.syncBlockedReason(for: doc.id)
+        XCTAssertNil(block)
+        try await a.saveWorkingFile(doc.id)
+        XCTAssertEqual(try NotebookFilePackage.verifiedDigest(file), saved.digest)
+        let b = try NotebookStore(root: root.appendingPathComponent("Fresh"))
+        let reopened = try await b.openWorkingFile(file, external: true) { _ in [] }
+        XCTAssertEqual(reopened.pages.count, 2)
+        let received = try await b.snapshot(doc.id)
+        XCTAssertEqual(received.cues, local.cues)
+        XCTAssertEqual(received.audio, local.audio)
+        XCTAssertEqual(received.pages, local.pages)
+        try await b.append(mark(45), to: reopened.pages[1].id, time: stamp)
+        try await b.saveWorkingFile(doc.id)
+        _ = try await a.refreshExternalInk(doc.id)
+        let updated = try await a.snapshot(doc.id)
+        XCTAssertEqual(updated.cues.count, 2)
+        XCTAssertEqual(updated.audio, local.audio)
+
+        // A tag change takes the full writer. Its checkpoint must keep the
+        // clip and cue history established by the two incremental writes.
+        let key = NotebookStore.audioClockPage.uuidString
+        let previous = try NotebookFilePackage.read(file)
+        let clock = try XCTUnwrap(NotebookFilePackage.readClocks(previous.manifest, in: file)?[key])
+        try await a.perform(.addTag(doc.id, "Playback"))
+        try await a.saveWorkingFile(doc.id)
+        let full = try NotebookFilePackage.read(file)
+        XCTAssertEqual(full.manifest.tags, ["Playback"])
+        let retained = try XCTUnwrap(NotebookFilePackage.readClocks(full.manifest, in: file)?[key])
+        let decoder = PropertyListDecoder()
+        XCTAssertEqual(try decoder.decode(PageClocks.self, from: retained).objects,
+                       try decoder.decode(PageClocks.self, from: clock).objects)
+    }
+
     func testPageStructureMergeBlocksAudioDifferenceWithoutLosingTimedInk() async throws {
         let root = try NativePackage.directory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -214,6 +271,11 @@ final class PageStructureLegacyTests: XCTestCase {
         let before = try await local.snapshot(doc.id)
         XCTAssertEqual(before.cues.count, 1)
         let remote = try await peer.edit(doc, .insert(relativeTo: first, side: .after, template: .blank)).notebook
+        let remoteSound = try audioFixture(root)
+        let added = remote.pages[1].id
+        _ = try await peer.edit(remote, .attachAudio(page: added, clip: remoteSound.clip), audio: remoteSound)
+        let remoteInk = try mark(117)
+        try await peer.append(remoteInk, to: added, time: AudioStamp(clip: remoteSound.clip.id, offsetMS: 51))
         try await peer.saveWorkingFile(doc.id)
         let publication = try NotebookFilePackage.read(file)
         XCTAssertEqual(publication.manifest.document, remote)
@@ -231,6 +293,23 @@ final class PageStructureLegacyTests: XCTestCase {
         XCTAssertEqual(after.cues, before.cues)
         let hash = sound.clip.resource.hash
         XCTAssertEqual(try NotebookStore.hash(cold.audioURL(hash)), hash)
+        let home = root.appendingPathComponent("Home")
+        let preserved = try await cold.preserveConflict(doc.id, in: home, allowsPDF: { _ in true }) { _ in [] }
+        let copy = try XCTUnwrap(preserved)
+        let stored = try await cold.snapshot(copy.id)
+        let recording = try XCTUnwrap(stored.audio.first)
+        XCTAssertEqual(stored.audio.count, 1)
+        XCTAssertEqual(recording.resource, remoteSound.clip.resource)
+        XCTAssertNotEqual(recording.id, remoteSound.clip.id)
+        let cue = try XCTUnwrap(stored.cues.first)
+        XCTAssertEqual(stored.cues.count, 1)
+        XCTAssertEqual(cue.time, AudioStamp(clip: recording.id, offsetMS: 51))
+        let lastPage = try XCTUnwrap(stored.pages.last)
+        XCTAssertEqual(cue.page, lastPage.page.id)
+        XCTAssertEqual(cue.stroke, lastPage.strokes.first?.id)
+        XCTAssertEqual(lastPage.strokes.first?.raw, remoteInk.raw)
+        let written = try XCTUnwrap(LocalDocuments.workingPackages(in: home).first)
+        try NotebookFilePackage.verifyObjects(NotebookFilePackage.read(written), in: written)
         XCTAssertEqual(try NotebookFilePackage.verifiedDigest(file), publication.digest)
         try NotebookFilePackage.verifyObjects(publication, in: file)
     }

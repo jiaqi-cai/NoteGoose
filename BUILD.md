@@ -1,6 +1,6 @@
 # Build NoteGoose for iPad
 
-The repository includes the Xcode project, Swift package, thumbnail extension and the arm64 dependencies for Apple silicon. NoteGoose targets iPadOS 18 or later. This build was tested with Xcode 27.2.
+The repository includes the Xcode project, Swift package, thumbnail extension and the arm64 dependencies for Apple silicon. NoteGoose targets iPadOS 18 or later. The simulator build was tested with Xcode 27.2 and 27.3.
 
 ## Run on an iPad simulator
 
@@ -22,7 +22,7 @@ xcodebuild -project NoteGoose.xcodeproj -scheme NoteGoose \
   -derivedDataPath .build/Simulator -jobs 3 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO clean build
 ```
 
-The [workflow](.github/workflows/data-integrity.yml) selects an available iPad on the iOS 27.2 runtime and checks the arm64 slice of the framework, app and thumbnail extension.
+The [workflow](.github/workflows/data-integrity.yml) checks Xcode 27.2 or 27.3 against the installed simulator SDK, selects an available iPad on the matching runtime or iOS 27.2 and checks the arm64 slice of the framework, app and thumbnail extension.
 
 ## Build for a device
 
@@ -46,7 +46,25 @@ Run `swift test -c release --filter DataIntegrityTests` on an Apple silicon Mac.
 - `Packages/` contains the local Swift package, document and storage engines, drawing, audio, search, import and export.
 - `ThumbnailExtension/` renders notebook covers for Quick Look.
 - `Vendor/` provides the Google Ink bridge, privacy manifests and the [Google Ink](Vendor/Notices/GoogleInk.txt) and [Abseil](Vendor/Notices/Abseil-20260526.txt) notices.
-- `Tools/GoogleInkWindow/` contains the bridge sources and an optional rebuild script. Rebuilding uses Xcode, CMake 3.25 or later, Ninja and Python 3. Run `bash Tools/GoogleInkWindow/build.sh /path/to/work-directory` in a separate checkout. The script obtains the pinned upstream archives if needed, checks their SHA-256 digests and replaces the bundled framework and notices in that checkout.
+- `Tools/GoogleInkWindow/` contains the bridge sources, checksums and an optional rebuild script.
+
+## Verify the bundled Google Ink bridge
+
+From the repository root, check the three arm64 static libraries offline with the macOS system tool. Each path should report `OK`. A missing or changed library makes the command fail.
+
+```sh
+shasum -a 256 -c Tools/GoogleInkWindow/SHA256SUMS.txt
+```
+
+The [checksums](Tools/GoogleInkWindow/SHA256SUMS.txt) cover the binaries in `Vendor/GoogleInkWindow.xcframework`. Use the checksum list from a trusted copy of the same release. Each archive records SDK 27.2, with deployment targets of iOS 18.0, iOS Simulator 18.0 and macOS 14.0 respectively. The toolchain used to check these artifacts was Xcode 27.2 (27B52), Apple Clang 21.0.0 (clang-2100.4.1.1) and Apple Swift 6.4.2 on Apple silicon.
+
+### Optional rebuild
+
+The [build script](Tools/GoogleInkWindow/build.sh) pins [Google Ink commit 1b7a473](https://github.com/google/ink/commit/1b7a473979750049b85f69c85650e01c1e600aee) and [Abseil 20260526.0](https://github.com/abseil/abseil-cpp/tree/20260526.0). It downloads missing source archives and verifies their SHA-256 digests.
+
+Run `bash Tools/GoogleInkWindow/build.sh /path/to/work-directory` in a separate checkout with Xcode, CMake 3.25 or later, Ninja and Python 3. The script replaces the framework and notices in that checkout.
+
+Pinning the sources alone does not guarantee a byte-for-byte rebuild. Compiler and archiver versions, archive member order and timestamps can affect the output. Record the exact tool versions when rebuilding and investigate differences before updating the checksums.
 
 ## Notebook files
 

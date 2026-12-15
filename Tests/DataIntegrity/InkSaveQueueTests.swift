@@ -129,7 +129,8 @@ final class InkSaveQueueTests: XCTestCase {
                               userInfo: [NSUnderlyingErrorKey: POSIXError(.ENOSPC)])
             }
             try await journal.append(items)
-        }, commit: { try await store.commitQueuedInk($0) }, pause: { try await gate.pause($0) })
+        }, commit: { try await store.commitQueuedInk($0) },
+           appendEmergency: { _ in throw POSIXError(.ENOSPC) }, pause: { try await gate.pause($0) })
         let ink = try makeInk(note, 12)
         queue.enqueue(ink)
         try await eventually { queue.storageFull }
@@ -370,7 +371,8 @@ final class InkSaveQueueTests: XCTestCase {
         let queue = InkSaveQueue(journal: journal, files: publisher(), append: { items in
             if await !gate.enter() { throw POSIXError(.EIO) }
             try await journal.append(items)
-        }, commit: { try await store.commitQueuedInk($0) }, warningDelay: .milliseconds(25),
+        }, commit: { try await store.commitQueuedInk($0) },
+           appendEmergency: { _ in throw POSIXError(.EIO) }, warningDelay: .milliseconds(25),
            pause: { _ in try await Task.sleep(for: .seconds(120)) })
         queue.enqueue(first)
         try await eventually { queue.health == .degraded(.memoryOnly) }
@@ -431,7 +433,7 @@ final class InkSaveQueueTests: XCTestCase {
         XCTAssertEqual(queue.health, .healthy)
     }
 
-    func testWrongJournalSchemaAllowsAnEmergencyExportOfStaging() async throws {
+    func testWrongJournalSchemaAndUnavailableFallbackAllowAnEmergencyExportOfStaging() async throws {
         let root = try NativePackage.directory()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = try NotebookStore(root: root)
@@ -441,6 +443,7 @@ final class InkSaveQueueTests: XCTestCase {
         try db.run("CREATE TABLE ink (unexpected INTEGER)")
         let queue = InkSaveQueue(journal: journal, files: publisher(),
                                  commit: { try await store.commitQueuedInk($0) },
+                                 appendEmergency: { _ in throw POSIXError(.EIO) },
                                  pause: { _ in try await Task.sleep(for: .seconds(120)) })
         let item = try makeInk(note, 5)
         queue.enqueue(item)

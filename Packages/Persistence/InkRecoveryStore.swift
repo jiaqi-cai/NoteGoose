@@ -4,13 +4,13 @@ import Darwin
 import Foundation
 import NativeDocumentIO
 
-/// Last resort after the original journal row and a fresh append both failed
-/// verification. Keep the independent copy outside the suspect SQLite file.
+/// Checksummed, individually verifiable files outside SQLite. Permanently
+/// isolated copies and the replayable emergency log use separate directories.
 struct InkRecoveryStore {
-    private let directory: URL
+    let directory: URL
 
-    init(root: URL) {
-        directory = root.appendingPathComponent("InkRecovery", isDirectory: true)
+    init(root: URL, folder: String = "InkRecovery") {
+        directory = root.appendingPathComponent(folder, isDirectory: true)
     }
 
     private func exists() throws -> Bool {
@@ -27,17 +27,20 @@ struct InkRecoveryStore {
         directory.appendingPathComponent(id.uuidString + ".ink")
     }
 
-    func ids() throws -> [UUID] {
+    func files() throws -> [URL] {
         guard try exists() else { return [] }
         return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-            .compactMap { url in
-                guard url.pathExtension == "ink" else { return nil }
-                return UUID(uuidString: url.deletingPathExtension().lastPathComponent)
-            }
     }
 
-    func read(_ id: UUID) throws -> PendingInk {
-        let fd = Darwin.open(file(id).path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+    func ids() throws -> [UUID] {
+        try files().compactMap { url in
+            guard url.pathExtension == "ink" else { return nil }
+            return UUID(uuidString: url.deletingPathExtension().lastPathComponent)
+        }
+    }
+
+    func read(_ id: UUID, at url: URL? = nil) throws -> PendingInk {
+        let fd = Darwin.open((url ?? file(id)).path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         let source = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? source.close() }
@@ -55,13 +58,13 @@ struct InkRecoveryStore {
         return item
     }
 
-    func save(_ item: PendingInk) throws {
+    func save(_ item: PendingInk, at url: URL? = nil) throws {
         if try !exists() {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                     attributes: [.posixPermissions: 0o700])
             try NativePackage.syncDirectory(directory.deletingLastPathComponent())
         }
-        let id = item.stroke.id, target = file(id)
+        let id = item.stroke.id, target = url ?? file(id)
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
         let payload = try encoder.encode(item)
@@ -71,7 +74,7 @@ struct InkRecoveryStore {
         defer { try? handle.close() }
         try handle.synchronize()
         try NativePackage.syncDirectory(directory)
-        let verified = try read(id)
+        let verified = try read(id, at: target)
         guard verified.document == item.document, verified.page == item.page,
               verified.stroke == item.stroke, verified.stamp == item.stamp else {
             throw CocoaError(.fileReadCorruptFile)

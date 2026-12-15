@@ -31,8 +31,14 @@ extension NotebookStore {
             incomingLabel:String(localized: "从文件导入 · ")+(delivery?.title ?? url.deletingPathExtension().lastPathComponent),delivery:delivery,allowsVersion:allowsVersion,inspectPDF:inspectPDF)
     }
 
+    nonisolated func importConflict(_ url: URL, original: UUID, title: String, receipt: Delivery,
+                                    inspectPDF: @escaping @Sendable (URL) throws -> [NotePage]) async throws -> Notebook {
+        try await receiveNative(url, folder: nil, copyIfPresent: true, copyTitle: title, incomingLabel: nil,
+                                delivery: receipt, allowsVersion: nil, conflictSource: original, inspectPDF: inspectPDF).notebook
+    }
+
     private nonisolated func receiveNative(_ url:URL,folder:UUID?,copyIfPresent:Bool,copyTitle:String?,incomingLabel:String?,delivery:Delivery?,
-        allowsVersion:(@Sendable (URL)throws->Bool)?,inspectPDF:@escaping @Sendable (URL)throws->[NotePage]) async throws -> ImportedNotebook {
+        allowsVersion:(@Sendable (URL)throws->Bool)?,conflictSource: UUID? = nil, inspectPDF:@escaping @Sendable (URL)throws->[NotePage]) async throws -> ImportedNotebook {
         try Task.checkCancellation()
         let task = Task.detached {
             try Task.checkCancellation()
@@ -40,7 +46,14 @@ extension NotebookStore {
             defer { workspace.remove() }
             let directory = workspace.directory
             let manifest = try Self.readSelectedFile(url) { file in
-                if let delivery,try ImportFileStamp.digest(file) != delivery.hash { throw NoteError.invalid("分享笔记原件校验失败") }
+                if let conflictSource {
+                    let state = try NotebookFilePackage.read(file)
+                    guard state.manifest.document.id == conflictSource,
+                          state.digest.map({ String(format: "%02x", $0) }).joined() == delivery?.hash
+                    else { throw NativePackage.invalid }
+                } else if let delivery, try ImportFileStamp.digest(file) != delivery.hash {
+                    throw NoteError.invalid("分享笔记原件校验失败")
+                }
                 return try NativePackage.unpack(file,in:directory)
             }
             let note = manifest.document

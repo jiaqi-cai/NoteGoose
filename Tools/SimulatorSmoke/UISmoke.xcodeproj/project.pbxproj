@@ -1,0 +1,196 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		73B0305BD421C857AE4CA31A /* Browser.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9F0A613E42ADF708BFFC4B6 /* Browser.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		A56534D292E9EB42547E8D5F /* UISmoke.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = UISmoke.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		B9F0A613E42ADF708BFFC4B6 /* Browser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Browser.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		C9D85034535E67188463378F /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A56534D292E9EB42547E8D5F /* UISmoke.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		D760DF6BEA51223B527EA3A4 /* Tests */ = {
+			isa = PBXGroup;
+			children = (
+				B9F0A613E42ADF708BFFC4B6 /* Browser.swift */,
+			);
+			path = Tests;
+			sourceTree = "<group>";
+		};
+		FEB5659777223950689B530B = {
+			isa = PBXGroup;
+			children = (
+				D760DF6BEA51223B527EA3A4 /* Tests */,
+				C9D85034535E67188463378F /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		3C996E9CB5532B98661F7CC7 /* UISmoke */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 338E9CC52A4DB4D664BF7A6C /* Build configuration list for PBXNativeTarget "UISmoke" */;
+			buildPhases = (
+				105D943EDBB7F6BA5D0704FB /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = UISmoke;
+			packageProductDependencies = (
+			);
+			productName = UISmoke;
+			productReference = A56534D292E9EB42547E8D5F /* UISmoke.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		1AEDA65C7BB308CE69CF91D8 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+				};
+			};
+			buildConfigurationList = 87C6C4AC2ECABACF0DAC5862 /* Build configuration list for PBXProject "UISmoke" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = FEB5659777223950689B530B;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = C9D85034535E67188463378F /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				3C996E9CB5532B98661F7CC7 /* UISmoke */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		105D943EDBB7F6BA5D0704FB /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				73B0305BD421C857AE4CA31A /* Browser.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		016B101A3877DC9778988258 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		01FE2E205DD5CAF0E3237E06 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "io.github.jiaqi-cai.NoteGoose.UISmoke";
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 2;
+			};
+			name = Release;
+		};
+		AA559EB68E2992139E8ECACB /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "io.github.jiaqi-cai.NoteGoose.UISmoke";
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 2;
+			};
+			name = Debug;
+		};
+		D49A13C9A3EC967F1B9C42BB /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		338E9CC52A4DB4D664BF7A6C /* Build configuration list for PBXNativeTarget "UISmoke" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA559EB68E2992139E8ECACB /* Debug */,
+				01FE2E205DD5CAF0E3237E06 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		87C6C4AC2ECABACF0DAC5862 /* Build configuration list for PBXProject "UISmoke" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				016B101A3877DC9778988258 /* Debug */,
+				D49A13C9A3EC967F1B9C42BB /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 1AEDA65C7BB308CE69CF91D8 /* Project object */;
+}

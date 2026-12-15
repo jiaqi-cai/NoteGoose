@@ -397,3 +397,12 @@
 "ZIP 包含重复路径" = "The ZIP contains a duplicate path.";
 "无法写入 ZIP 文件" = "Couldn’t write a file from the ZIP archive.";
 "文件中的版本已改变，本机编辑仍保留。图片、录音、链接或其他对象在两端都改过时，请一次只在一台设备上编辑；可从「文件」重开以查看外部版本。" = "The file changed and the local edits are still kept. If images, audio, links or other objects changed on both iPads, edit on one iPad at a time. Reopen from Files to see the other version.";
+"单文件交换格式暂不支持页面结构归档，请使用工作文稿目录" = "The single-file exchange format can’t store page history yet. Use a working document package instead.";
+"另一窗口已更新文稿，请重试" = "Another window updated this document. Try again.";
+"工作文稿暂时不可写" = "The working document is temporarily unavailable for writing.";
+"恢复分支中的音频资源暂未支持" = "Audio in a recovery copy isn’t supported yet.";
+"文稿在保存期间改变，请重试" = "The document changed while it was being saved. Try again.";
+"文稿在合并期间改变，请重试" = "The document changed during the merge. Try again.";
+"有更新的待发布文稿，请重试" = "A newer version of this document is waiting to sync. Try again.";
+"资料库未就绪，暂时无法同步文稿" = "The library isn’t ready to sync this document yet.";
+"页面同步记录缺失" = "The page sync history is missing.";

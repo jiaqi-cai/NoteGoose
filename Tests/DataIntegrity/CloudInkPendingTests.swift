@@ -15,6 +15,145 @@ final class CloudInkPendingTests: XCTestCase {
         try NativePenModel().stroke([Sample(Point(x, 30), 0), Sample(Point(x + 20, 45), 0.12)], brush: Brush())
     }
 
+    private func versionFixture(in root: URL) async throws -> (NotebookStore, DocumentSnapshot, URL, URL) {
+        let store = try NotebookStore(root: root.appendingPathComponent("Library"))
+        let book = try await store.createBlank(title: "Version")
+        try await store.append(mark(30), to: book.pages[0].id)
+        let folder = root.appendingPathComponent("com~apple~CloudDocs")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = try await store.createWorkingFile(book.id, in: folder, external: true)
+        let snapshot = try await store.snapshot(book.id)
+        let peer = root.appendingPathComponent("Unresolved.notegoose")
+        let manifest = try NotebookFilePackage.read(file).manifest
+        let clocks = try XCTUnwrap(NotebookFilePackage.readClocks(manifest, in: file))
+        let v15 = try NotebookFilePackage.write(snapshot, at: peer, replacing: nil, writer: UUID(),
+            position: nil, pdf: { _ in root }, image: { _ in root }, audio: { _ in root }, pageInkClocks: clocks)
+        XCTAssertEqual(v15.manifest.version, 15)
+        return (store, snapshot, file, peer)
+    }
+
+    func testPausedVersionSurvivesIncompleteDeliveryAndLocalPublicationUntilReviewSucceeds() async throws {
+        let root = try NativePackage.directory()
+        defer { try? fm.removeItem(at: root) }
+        let (store, snapshot, file, peer) = try await versionFixture(in: root)
+        let id = snapshot.document.id
+        do { _ = try await store.mergeCloudVersion(peer, into: id); XCTFail("Missing version history") }
+        catch is SyncBlockedError {}
+        let paused = try await store.link(id)
+        let reason = try XCTUnwrap(paused?.blocked)
+        let version = try NotebookFilePackage.read(peer)
+        XCTAssertEqual(paused?.conflictDigest, version.digest)
+        let home = root.appendingPathComponent("Home")
+        let missing = root.appendingPathComponent("Downloading.notegoose")
+        let copied = try await NotebookStore.$additionalConflictVersions.withValue([missing, peer]) {
+            try await store.preserveConflict(id, in: home, allowsPDF: { _ in true }) { _ in [] }
+        }
+        let copy = try XCTUnwrap(copied)
+        XCTAssertNotEqual(copy.id, id)
+        let originalKey = try await store.conflictIdentifier(for: id)
+        XCTAssertNotNil(originalKey)
+        let entry = try XCTUnwrap(version.manifest.entries.first { $0.kind == .page })
+        try fm.removeItem(at: peer.appendingPathComponent("Objects/\(entry.sha256)"))
+        let extra = try mark(100)
+        try await NotebookStore.$additionalConflictVersions.withValue([peer]) {
+            // No-op refresh, explicit retry, then a changed primary. None can
+            // acknowledge the unresolved version until its objects are readable.
+            for attempt in 0..<3 {
+                let cold = try NotebookStore(root: store.root)
+                if attempt == 2 { try await cold.append(extra, to: snapshot.document.pages[0].id) }
+                do {
+                    if attempt == 0 { _ = try await cold.refreshExternalInk(id) }
+                    else { _ = try await cold.publishAndCheck(id, retryBlocked: true) }
+                    XCTFail("Incomplete version lifted the pause")
+                } catch let blocked as SyncBlockedError { XCTAssertEqual(blocked.reason, reason) }
+                let retained = try await cold.link(id)
+                XCTAssertEqual(retained?.blocked, reason)
+                XCTAssertEqual(retained?.conflictDigest, version.digest)
+                XCTAssertEqual(retained?.digest, try NotebookFilePackage.verifiedDigest(file))
+            }
+        }
+        let cold = try NotebookStore(root: store.root)
+        let saved = try await cold.snapshot(id)
+        XCTAssertEqual(saved.pages[0].strokes, snapshot.pages[0].strokes + [extra])
+        // Publishing an additional local stroke must not fork the same version twice.
+        let repeatedKey = try await cold.conflictIdentifier(for: id)
+        XCTAssertEqual(originalKey, repeatedKey)
+        let repeated = try await cold.preserveConflict(id, in: home, allowsPDF: { _ in true }) { _ in [] }
+        XCTAssertEqual(repeated?.id, copy.id)
+        let fork = try await cold.snapshot(copy.id)
+        XCTAssertEqual(fork.pages[0].strokes.map(\.raw), snapshot.pages[0].strokes.map(\.raw))
+        XCTAssertEqual(try LocalDocuments.workingPackages(in: home).count, 1)
+        _ = try await cold.publishAndCheck(id, retryBlocked: true) // Provider removed the conflicting version.
+        let cleared = try await cold.link(id)
+        XCTAssertNil(cleared?.blocked)
+        XCTAssertNil(cleared?.conflictDigest)
+    }
+
+    func testRetryTracksPrimaryThenPeerEvenWhenThePauseReasonRepeats() async throws {
+        let root = try NativePackage.directory()
+        defer { try? fm.removeItem(at: root) }
+        let (store, snapshot, file, peer) = try await versionFixture(in: root)
+        let id = snapshot.document.id
+        let old = try NotebookFilePackage.read(file)
+        let index = file.appendingPathComponent("Manifest.ng")
+        let original = try Data(contentsOf: index)
+        let clocks = try XCTUnwrap(NotebookFilePackage.readClocks(old.manifest, in: file))
+        let primary = try NotebookFilePackage.write(snapshot, at: file, replacing: old, writer: UUID(),
+            position: nil, pdf: { _ in root }, image: { _ in root }, audio: { _ in root }, pageInkClocks: clocks)
+        XCTAssertNotEqual(primary.digest, try NotebookFilePackage.verifiedDigest(peer))
+        do { _ = try await store.mergeCloudVersion(peer, into: id); XCTFail("Expected primary block") }
+        catch let blocked as SyncBlockedError { XCTAssertEqual(blocked.incomingDigest, primary.digest) }
+        let first = try await store.link(id)
+        XCTAssertEqual(first?.conflictDigest, primary.digest)
+
+        try original.write(to: index, options: .atomic)
+        var peerReason: String?
+        for _ in 0..<2 {
+            let replacement = try NotebookFilePackage.write(snapshot, at: peer, replacing: NotebookFilePackage.read(peer),
+                writer: UUID(), position: nil, pdf: { _ in root }, image: { _ in root }, audio: { _ in root },
+                pageInkClocks: clocks)
+            do {
+                _ = try await NotebookStore.$additionalConflictVersions.withValue([peer]) {
+                    try await store.publishAndCheck(id, retryBlocked: true)
+                }
+                XCTFail("Expected peer block")
+            } catch let blocked as SyncBlockedError {
+                XCTAssertEqual(blocked.incomingDigest, replacement.digest)
+                if let peerReason { XCTAssertEqual(blocked.reason, peerReason) }
+                peerReason = blocked.reason
+            }
+            let saved = try await store.link(id)
+            XCTAssertEqual(saved?.blocked, peerReason)
+            XCTAssertEqual(saved?.conflictDigest, replacement.digest)
+            XCTAssertEqual(saved?.digest, old.digest)
+        }
+        // A readable, mergeable replacement clears the old reason.
+        try fm.removeItem(at: peer)
+        try fm.copyItem(at: file, to: peer)
+        _ = try await NotebookStore.$additionalConflictVersions.withValue([peer]) {
+            try await store.publishAndCheck(id, retryBlocked: true)
+        }
+        let cleared = try await store.link(id)
+        XCTAssertNil(cleared?.blocked)
+        XCTAssertNil(cleared?.conflictDigest)
+    }
+
+    func testIncompleteVersionDoesNotPauseAnOrdinaryRefresh() async throws {
+        let root = try NativePackage.directory()
+        defer { try? fm.removeItem(at: root) }
+        let (store, snapshot, file, peer) = try await versionFixture(in: root)
+        let id = snapshot.document.id, digest = try NotebookFilePackage.verifiedDigest(file)
+        try fm.removeItem(at: peer.appendingPathComponent("Manifest.ng"))
+        let changes = try await NotebookStore.$additionalConflictVersions.withValue([peer]) {
+            try await store.refreshExternalInk(id)
+        }
+        XCTAssertTrue(changes.isEmpty)
+        let current = try await store.link(id)
+        XCTAssertNil(current?.blocked)
+        XCTAssertNil(current?.conflictDigest)
+        XCTAssertEqual(try NotebookFilePackage.verifiedDigest(file), digest)
+    }
+
     private enum FirstErase { case current, legacy, missingEvidence, undoAdd, insertedPage, wholeEraser }
 
     // Both replicas start with S. A removes it locally, but B publishes S+T

@@ -7,8 +7,18 @@ import NativeDocumentIO
 
 public struct SyncBlockedError: LocalizedError, Equatable, Sendable {
     public let reason: String
-    public init(_ reason: String) { self.reason = reason }
-    public var errorDescription: String? { reason }
+    // Only semantic conflicts may produce a copy. A malformed or incomplete
+    // publication, an I/O error, or a limit violation must never opt in.
+    let preservesBranch: Bool
+    var incomingDigest: Data?
+    public init(_ reason: String) { self.init(reason, preservesBranch: false) }
+    init(_ reason: String, preservesBranch: Bool) {
+        self.reason = reason
+        self.preservesBranch = preservesBranch
+    }
+    public var errorDescription: String? {
+        Bundle.main.localizedString(forKey: reason, value: reason, table: nil)
+    }
 }
 
 /// The document clock and per-page metadata are committed alongside the

@@ -271,9 +271,13 @@ final class LibraryModel: ObservableObject {
     private var autoImportPausedUntil:Date?
     @Published var unsaved = 0
     @Published var inkStorageFull = false
+    @Published var inkCapturePaused = false
     var inkSession: LibraryInkSession?
     var inkSubscriptions = Set<AnyCancellable>()
     @Published var pendingFiles = Set<UUID>()
+    @Published var conflictCopies = [UUID: UUID]()
+    var conflictKeys = [UUID: UUID]()
+    var conflictTasks = [UUID: Task<Void, Never>]()
     @Published var blockedReasons = [UUID: String]()
     var syncBlocked: Dictionary<UUID, String>.Keys { blockedReasons.keys }
     @Published var inkHealth = InkSaveQueue.Health.healthy
@@ -285,6 +289,10 @@ final class LibraryModel: ObservableObject {
             // Both library switching and backup restoration replace the store.
             // A canceled import can still return a partially committed report.
             guard oldValue !== store else { return }
+            for task in conflictTasks.values { task.cancel() }
+            conflictTasks.removeAll()
+            conflictKeys.removeAll()
+            conflictCopies.removeAll()
             attachInkSession(store)
             guard oldValue != nil else { return }
             metadataRetry?.cancel()
@@ -424,6 +432,7 @@ final class LibraryModel: ObservableObject {
         Task.detached(priority:.utility) { next.purgeImportedOriginals() }
         passageReader = SourceTextReader(asset:{ next.asset($0) })
         catalog = contents; tabs = workspace; recentIDs = visits
+        reconcileConflictCopies()
         inkClipboard = ink; mixedClipboard = objects
         folderID = nil
         initialPosition = nil; unavailablePosition = nil
@@ -769,23 +778,6 @@ final class LibraryModel: ObservableObject {
         }
     }
 
-    private func sourcePermissions(_ note: Notebook, store: NotebookStore) async throws -> PDFPermissions {
-        try await withPDFPasswords { try await readSourcePermissions(note, store: store) }
-    }
-
-    /// A presented panel needs to host its own password challenge. Sending
-    /// a global browser request would dismiss that panel before it can share.
-    func readSourcePermissions(_ note: Notebook, store: NotebookStore) async throws -> PDFPermissions {
-        let session = passwordSession
-        return try await Task.detached {
-            var rights = PDFPermissions.unrestricted
-            for hash in Set(note.pages.compactMap(note.hash(for:))) {
-                rights = try rights.combined(with: PDFProtection.permissions(store.asset(hash), session: session))
-            }
-            return rights
-        }.value
-    }
-
     @discardableResult func add(_ url: URL?) async -> Bool {
         guard await readerViewport?.finishInlineText() != false, !working else { return false }
         working = true; defer { working = false }
@@ -885,50 +877,6 @@ final class LibraryModel: ObservableObject {
         if openAfter { await open(doc) }
     }
 
-    private static func isExternal(_ url:URL,home:URL) throws -> Bool {
-        if LocalDocuments.contains(url,in:home) { return false }
-        // Keep other restored libraries and the original-recovery area isolated.
-        guard LocalDocuments.isOutsideDocuments(url) else {
-            throw NoteError.invalid(String(localized:"请选择当前资料库或外部位置的文件或文件夹"))
-        }
-        return true
-    }
-
-    private func readDocument(_ url:URL,store:NotebookStore) async throws -> Notebook {
-        guard let filesDirectory else { throw NoteError.invalid(String(localized:"资料库尚未就绪")) }
-        let external = try Self.isExternal(url,home:filesDirectory)
-        let book = try await withPDFPasswords {
-            // Retry a partially delivered cloud package outside file coordination.
-            // Every attempt still checks the manifest, objects and file binding.
-            for pause in [250,750,1500,3000] where external && url.pathComponents.contains("com~apple~CloudDocs") {
-                do { return try await store.openWorkingFile(url,preservingConflictsIn:filesDirectory,external:true) { try PDFSource.pages($0) } }
-                catch NoteError.invalid(let reason) where reason == "原生笔记包的格式、记录长度或校验和无效" {
-                    try await Task.sleep(for:.milliseconds(pause))
-                }
-            }
-            return try await store.openWorkingFile(url,preservingConflictsIn:filesDirectory,external:external) { try PDFSource.pages($0) }
-        }
-        if let entry = try await store.catalogEntry(forOpenedFile:book.id), !entry.trashed,
-           let slot = catalog.entries.firstIndex(where:{ $0.id == book.id }) {
-            if catalog.entries[slot] != entry {
-                var entries = catalog.entries
-                entries[slot] = entry
-                catalog = LibraryCatalog(folders:catalog.folders,entries:entries)
-            }
-        } else {
-            // Reconcile both identities after a remote edit or a conflict.
-            catalog = try await store.fileCatalog(in:filesDirectory,includingExternal:true)
-        }
-        return book
-    }
-
-    private func reopen(_ id:UUID,store:NotebookStore) async throws -> Notebook {
-        guard let url = try await store.workingFile(for:id) else {
-            throw NoteError.invalid(String(localized:"笔记本当前不可用"))
-        }
-        return try await readDocument(url,store:store)
-    }
-
     func readingAnchor(for id:UUID) async throws -> ReadingPosition? {
         if let active,active.id == id,let live = readerViewport?.position,
            active.pages.contains(where:{ $0.id == live.pageID }) { return live }
@@ -944,18 +892,6 @@ final class LibraryModel: ObservableObject {
         let saved = try await readingAnchor(for:id)
         let index = saved.flatMap { anchor in book.pages.firstIndex { $0.id == anchor.pageID } } ?? 0
         return (book,index)
-    }
-
-    func openEntry(_ id: UUID, at pageID:UUID? = nil, search:SearchSelection? = nil,initialAnchor:ReadingPosition? = nil) async {
-        guard await readerViewport?.finishInlineText() != false else { return }
-        guard let store, !working else { return }
-        working = true; defer { working = false }
-        do {
-            let book = try await reopen(id,store:store)
-            if let search, !book.pages.contains(where:{ $0.id == search.destination.page }) { throw NoteError.invalid(String(localized: "搜索结果的页面已移除")) }
-            await open(book,at:pageID,search:search,initialAnchor:initialAnchor)
-        }
-        catch { message = error.localizedDescription }
     }
 
     func compose(_ request:NotebookComposition,folder:UUID?) async -> Bool {
@@ -1088,6 +1024,7 @@ final class LibraryModel: ObservableObject {
     }
 
     func reconcileForeground() {
+        reconcileConflictCopies()
         if let queue = inkSession?.queue {
             Task { await queue.replay() }
             for id in pendingFiles { queue.files.request(id, immediately: true) }
@@ -1338,69 +1275,9 @@ final class LibraryModel: ObservableObject {
         }
     }
 
-    func legacyHighlightGlyphs(_ stroke:Stroke,on page:NotePage,in note:Notebook,text:String) async throws -> [HighlightGlyph]? {
-        let boxes = ([stroke.outline] + (stroke.additionalContours ?? [])).compactMap { ring -> PageBox? in
-            guard ring.count == 4 else { return nil }
-            return PageBox(x:ring[0].x,y:ring[0].y,width:ring[2].x-ring[0].x,height:ring[2].y-ring[0].y)
-        }
-        guard let hash = note.hash(for:page), let index = page.sourceIndex else { return nil }
-        return try await passageReader?.highlightGlyphs(hash:hash,index:index,mapping:page.mapping,text:text,boxes:boxes)
-    }
-
-    private var eraserWrite: Task<Bool,Never>?
-    private var eraserWriteID: UUID?
-    func erase(on id:UUID,trail:[Point],wholeIDs:[UUID]?,radius:Double) async -> Bool {
-        let previous = eraserWrite, token = UUID(), document = active?.id
-        let write = Task { @MainActor in
-            _ = await previous?.value
-            guard active?.id == document else { return false }
-            return await commitErase(on:id,trail:trail,wholeIDs:wholeIDs,radius:radius)
-        }
-        eraserWrite = write; eraserWriteID = token
-        let result = await write.value
-        if eraserWriteID == token { eraserWrite = nil; eraserWriteID = nil }
-        return result
-    }
-
-    private func commitErase(on id:UUID,trail:[Point],wholeIDs:[UUID]?,radius:Double) async -> Bool {
-        guard let note = active, let page = note.pages.first(where:{ $0.id == id }), let store, !trail.isEmpty else { return false }
-        do {
-            let strokes = try await store.strokes(on:id)
-            var wholeIDs = wholeIDs
-            if let ids = wholeIDs, !Set(ids).isSubset(of:Set(strokes.map(\.id))) {
-                // A previous queued cut may already have replaced the preview's parent with fragments.
-                let represented = Set(ids)
-                wholeIDs = strokes.compactMap { stroke in
-                    if represented.contains(stroke.id) { return stroke.id }
-                    guard stroke.fragmentOf != nil else { return nil }
-                    let target = StrokeHitTarget(stroke)
-                    var previous = trail[0]
-                    return trail.contains { point in
-                        defer { previous = point }
-                        return target.hits(from:previous,to:point,radius:radius)
-                    } ? stroke.id : nil
-                }
-                if wholeIDs?.isEmpty == true { return true }
-            }
-            let selected = wholeIDs.map(Set.init)
-            let marks = strokes.filter { $0.highlightedText != nil && selected?.contains($0.id) != false }
-            var legacy = [UUID:[HighlightGlyph]]()
-            for stroke in marks where stroke.highlightGlyphs == nil {
-                let target = StrokeHitTarget(stroke)
-                var previous = trail[0]
-                guard trail.contains(where:{ point in
-                    defer { previous = point }
-                    return target.hits(from:previous,to:point,radius:0)
-                }), let text = stroke.highlightedText else { continue }
-                guard let glyphs = try await legacyHighlightGlyphs(stroke,on:page,in:note,text:text)
-                else { throw NoteError.invalid(String(localized: "无法从原 PDF 核对这处旧高亮的字框，高亮已保留")) }
-                legacy[stroke.id] = glyphs
-            }
-            guard active?.id == note.id, active?.pages.contains(page) == true else { return false }
-            if marks.isEmpty, let ids = wholeIDs { return await editPages(.eraseStrokes(page:id,ids:ids)) }
-            return await editPages(.partialErase(page:id,trail:trail,wholeIDs:wholeIDs,legacyGlyphs:legacy.isEmpty ? nil : legacy,radius:radius))
-        } catch { message = error.localizedDescription; return false }
-    }
+    // Serialize cuts within this window. A second cut can target fragments
+    // from the previous one, even when the preview still shows the parent.
+    var queuedErase: (token: UUID, write: Task<Bool, Never>)?
 
     @discardableResult
     func editPages(_ command: PageCommand, external: PreparedPDF? = nil, image: ImageSource? = nil, audio:PreparedAudio? = nil, fromInlineText:Bool = false) async -> Bool {
@@ -1495,34 +1372,5 @@ final class LibraryModel: ObservableObject {
             readerViewport?.view.setNeedsLayout()
             return false
         }
-    }
-
-    func saveVersion(document:UUID,name:String) async throws {
-        guard let store,!working else { throw NoteError.invalid(String(localized: "请等当前操作完成")) }
-        working = true
-        defer { working = false }
-        if active?.id == document {
-            readerViewport?.finishInput()
-            await flush()
-            guard unsaved == 0 else { throw NoteError.invalid(String(localized: "当前笔迹尚未保存")) }
-        }
-        let note = try await store.notebook(document)
-        guard try await sourcePermissions(note,store:store).copy else { throw NoteError.invalid(String(localized: "原件权限禁止保存独立版本")) }
-        try await store.createVersion(of:document,label:name)
-    }
-
-    func recoverVersion(_ version:NotebookVersion,document:UUID) async throws -> UUID {
-        guard let store,let filesDirectory,!working,let entry = catalog.entries.first(where:{ $0.id == document && !$0.trashed }) else { throw NoteError.invalid(String(localized: "笔记本当前不可用")) }
-        working = true
-        defer { working = false }
-        let copy = try await withPDFPasswords {
-            try await store.restoreVersion(version.id,of:document,folder:entry.folder,title:entry.title+" · "+version.label) { file in
-                guard try PDFProtection.permissions(file).copy else { throw NoteError.invalid(String(localized: "原件权限禁止恢复为独立笔记")) }
-                return try PDFSource.pages(file)
-            }
-        }
-        _ = try await store.createWorkingFileInBackground(copy.id,in:filesDirectory)
-        catalog = try await store.fileCatalog(in:filesDirectory,includingExternal:true)
-        return copy.id
     }
 }

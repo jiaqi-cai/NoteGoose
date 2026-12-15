@@ -58,6 +58,7 @@ extension NotebookStore {
         var retired: [NativePackage.Entry]? = nil
         var inkClock: Data? = nil
         var blocked: String? = nil
+        var conflictDigest: Data? = nil
         var metadata: DocumentMetadata? = nil
 
         func accepts(_ state: NotebookFilePackage.State, localID: UUID, localRevision: Int) -> Bool {
@@ -78,6 +79,10 @@ extension NotebookStore {
         func url() throws -> URL {
             var stale = false
             return try URL(resolvingBookmarkData:bookmark,options:.withoutUI,relativeTo:nil,bookmarkDataIsStale:&stale)
+        }
+
+        func isPausedExternal(_ id: UUID) -> Bool {
+            external == true && fileDocumentID == id && blocked != nil
         }
 
         func availableURL() -> URL? {
@@ -110,21 +115,47 @@ extension NotebookStore {
                       metadata: Notebook? = nil, replacing expected: FileLink? = nil) throws {
         let bookmark = try url.bookmarkData(options:.minimalBookmark,includingResourceValuesForKeys:nil,relativeTo:nil)
         let path = url.standardizedFileURL.resolvingSymlinksInPath().path
-        let link = FileLink(bookmark:bookmark,writer:writer,digest:digest,revision:revision,fileRevision:fileRevision ?? revision,
+        var link = FileLink(bookmark:bookmark,writer:writer,digest:digest,revision:revision,fileRevision:fileRevision ?? revision,
                             fileDocumentID:fileDocumentID,path:path,external:external ? true : nil,retired:retired,inkClock:inkClock,
                             metadata:external ? metadata.map(DocumentMetadata.init) : nil)
         try FileManager.default.createDirectory(at:linksDirectory,withIntermediateDirectories:true)
-        let data = try encoder.encode(link)
+        // A primary publication can succeed while another NSFileVersion is
+        // still unavailable. Only the final version check can lift that pause.
+        let cloud = external && fileDocumentID == id && Self.cloudPath(url) != nil
+        var data = try encoder.encode(link)
         try Self.linkWriteLock.withLock {
+            let current = cloud || expected != nil ? try self.link(id) : nil
             if let expected {
-                guard let current = try self.link(id), current.writer == expected.writer, current.path == expected.path,
+                guard let current, current.writer == expected.writer, current.path == expected.path,
                       current.digest == expected.digest, current.revision == expected.revision,
-                      current.blocked == expected.blocked else {
+                      current.blocked == expected.blocked, current.conflictDigest == expected.conflictDigest else {
                     throw NoteError.invalid("另一窗口已更新文稿，请重试")
                 }
             }
+            if cloud, let current, current.writer == writer, current.isPausedExternal(id) {
+                link.blocked = current.blocked
+                link.conflictDigest = current.conflictDigest
+                data = try encoder.encode(link)
+            }
             try data.write(to: linkURL(id), options: .atomic)
         }
+    }
+
+    /// An existing library entry can be used offline even when the original
+    /// security bookmark cannot resolve. This never opens a new external URL.
+    public func pausedNotebook(_ id: UUID) throws -> Notebook? {
+        guard let value = try link(id), value.isPausedExternal(id) else { return nil }
+        let book = try db.transaction(write: false) {
+            let note = try notebook(id)
+            guard note.id == id, !note.pages.isEmpty, try revision(id) >= value.revision,
+                  try db.query("SELECT COUNT(*) FROM pages WHERE doc=?", [.text(id.uuidString)],
+                               read: { Int(sqlite3_column_int64($0, 0)) }).first == note.pages.count
+            else { throw NativePackage.invalid }
+            return note
+        }
+        guard let current = try link(id), current.isPausedExternal(id),
+              current.writer == value.writer, current.path == value.path, current.digest == value.digest else { return nil }
+        return book
     }
 
     public func syncBlockedReason(for id: UUID) throws -> String? {
@@ -135,16 +166,18 @@ extension NotebookStore {
         _ = try markSyncBlocked(id, reason: reason, matching: nil)
     }
 
-    private func markSyncBlocked(_ id: UUID, reason: String?, matching expected: FileLink?) throws -> Bool {
+    private func markSyncBlocked(_ id: UUID, reason: String?, matching expected: FileLink?, incoming: Data? = nil) throws -> Bool {
         try Self.linkWriteLock.withLock {
             guard var value = try link(id) else { return false }
             if let expected {
                 guard value.writer == expected.writer, value.path == expected.path,
                       value.digest == expected.digest, value.revision == expected.revision,
-                      reason != nil || value.blocked == expected.blocked else { return false }
+                      value.blocked == expected.blocked, value.conflictDigest == expected.conflictDigest else { return false }
             }
-            if value.blocked != reason {
+            let digest = reason == nil ? nil : (expected == nil && value.blocked == reason ? value.conflictDigest : incoming)
+            if value.blocked != reason || value.conflictDigest != digest {
                 value.blocked = reason
+                value.conflictDigest = digest
                 try encoder.encode(value).write(to: linkURL(id), options: .atomic)
             }
             return true
@@ -156,7 +189,7 @@ extension NotebookStore {
         catch let blocked as SyncBlockedError {
             let recorded: Bool
             do {
-                recorded = try markSyncBlocked(id, reason: blocked.reason, matching: binding)
+                recorded = try markSyncBlocked(id, reason: blocked.reason, matching: binding, incoming: blocked.incomingDigest)
             } catch {
                 // The current session can still show the reason. Let the next
                 // coordinated attempt recheck the binding before persisting it.
@@ -166,6 +199,13 @@ extension NotebookStore {
             guard recorded else { throw NoteError.invalid("另一窗口已更新文稿，请重试") }
             throw blocked
         }
+    }
+
+    func clearVersionPause(_ id: UUID, after paused: FileLink) throws {
+        guard let current = try link(id), current.isPausedExternal(id), current.writer == paused.writer,
+              current.blocked == paused.blocked, current.conflictDigest == paused.conflictDigest,
+              try markSyncBlocked(id, reason: nil, matching: current)
+        else { throw NoteError.invalid("另一窗口已更新文稿，请重试") }
     }
 
     private func unbind(_ id: UUID) throws {
@@ -379,7 +419,7 @@ extension NotebookStore {
         }
         if let received = cloud {
             if try hasUnpublishedEdits(id) { return received }
-            return received.union(try reconcileVersions(id,at:url))
+            return received.union(try reconcileVersions(id,at:url, retrying: binding))
         }
         return try recordingSyncBlock(id, binding: binding) {
             try Self.readSelectedFile(url) { file in
@@ -396,22 +436,24 @@ extension NotebookStore {
     public func saveWorkingFileReceivingInk(_ id: UUID) throws -> Set<UUID> {
         try Task.checkCancellation()
         guard let binding = try link(id) else { throw NoteError.invalid("工作文稿未发布") }
-        return try recordingSyncBlock(id, binding: binding) {
-            try saveWorkingFileReceivingInk(id, binding: binding)
+        let url = try binding.url()
+        let received = try recordingSyncBlock(id, binding: binding) {
+            try saveWorkingFileReceivingInk(id, binding: binding, at: url)
         }
+        // Each peer records a failure against its own current binding. Do not
+        // try to record it again against the pre-publication checkpoint.
+        guard binding.isPausedExternal(id), Self.cloudPath(url) != nil,
+              try !hasUnpublishedEdits(id) else { return received }
+        return received.union(try reconcileVersions(id, at: url, retrying: binding))
     }
 
-    private func saveWorkingFileReceivingInk(_ id: UUID, binding: FileLink) throws -> Set<UUID> {
-        let url = try binding.url()
+    private func saveWorkingFileReceivingInk(_ id: UUID, binding: FileLink, at url: URL) throws -> Set<UUID> {
         if binding.external == true, !LocalDocuments.isOutsideDocuments(url),
            !LocalDocuments.contains(url,in:LocalDocuments.home(for:root)) {
             throw NoteError.invalid("文件提供者未允许写入文稿")
         }
         if let received = try reconcileCloud(id,at:url,binding:binding) {
-            // A manual retry must also inspect the unresolved file version
-            // that paused sync, even when the primary package is unchanged.
-            guard binding.blocked != nil, try !hasUnpublishedEdits(id) else { return received }
-            return received.union(try reconcileVersions(id, at: url))
+            return received
         }
         // Don't notify Files of a replacement just for leaving a reader at
         // the already published position. A real update rechecks inside the write.
@@ -609,10 +651,20 @@ extension NotebookStore {
         if !importedCopy, !inHome,
            let (id,binding) = try existingBinding(at:url,preferred:UUID()),
            try Self.cloudPath(url) != nil || hasPending(for: id) {
-            let cloud = try recordingSyncBlock(id, binding: binding) {
-                try reconcileCloud(id,at:url,binding:binding,opening:true)
+            do {
+                let cloud = try recordingSyncBlock(id, binding: binding) {
+                    try reconcileCloud(id,at:url,binding:binding,opening:true)
+                }
+                if cloud != nil { return try adoptFileName(id,at:url) }
+            } catch let blocked as SyncBlockedError {
+                // App opens can resume the verified local identity. Never use
+                // this for an import, an unrelated package or a provider error.
+                guard recoveryFolder != nil, external, let current = try link(id),
+                      current.writer == binding.writer, current.digest == binding.digest,
+                      current.path == binding.path, current.blocked == blocked.reason,
+                      let local = try pausedNotebook(id) else { throw blocked }
+                return local
             }
-            if cloud != nil { return try adoptFileName(id,at:url) }
         }
         // Another scene can publish a new anchor without changing the document
         // revision. Read the manifest, local binding and objects under one grant.
@@ -682,6 +734,14 @@ extension NotebookStore {
                 throw NoteError.invalid("文件中的版本已改变，本机编辑仍保留。请从「文件」重开以查看外部版本。")
             }
         }
+        // importNative commits the catalog entry. Verify the merge history
+        // first so a malformed clock cannot leave an unbound copy on each retry.
+        let verifiedClock = try Self.readSelectedFile(url) { file in
+            guard try NotebookFilePackage.verifiedDigest(file) == state.digest else {
+                throw NoteError.invalid("文稿在打开期间改变，请重新打开")
+            }
+            return try bindingClock(for:state.manifest,in:file)
+        }
         let imported = try await importNative(url,copyIfPresent:true,inspectPDF:inspectPDF)
         // Preserve the old local working copy (including its history) if a
         // provider delivered different content. Never publish it over the new file.
@@ -704,7 +764,7 @@ extension NotebookStore {
             } else { try unbind(id) }
         }
         try bind(imported.id,at:url,writer:UUID(),digest:state.digest,revision:state.manifest.revision,
-                 fileDocumentID:state.manifest.document.id,external:external || (!inHome && old?.1.external == true),inkClock:state.manifest.inkClock ?? (try bindingClock(for:state.manifest,in:url)),metadata:state.manifest.document)
+                 fileDocumentID:state.manifest.document.id,external:external || (!inHome && old?.1.external == true),inkClock:verifiedClock,metadata:state.manifest.document)
         if let anchor = state.manifest.readingPosition, anchor.isValid,
            let index = state.manifest.document.pages.firstIndex(where:{ $0.id == anchor.pageID }) {
             let restored = ReadingPosition(pageID:imported.pages[index].id,point:anchor.point,alignment:anchor.alignment,zoom:anchor.zoom)
@@ -813,6 +873,10 @@ extension NotebookStore {
             }
             guard let link = try link(id) else { continue }
             if home != nil && !includingExternal && link.external == true { continue }
+            if includingExternal && link.isPausedExternal(id) {
+                present.insert(id)
+                continue
+            }
             guard let url = link.availableURL() else {
                 // A provider can be offline, locked or waiting for a fresh
                 // grant. Even a clean link is needed to retain undo and identity.
@@ -834,8 +898,9 @@ extension NotebookStore {
         let present = Set(raw.entries.compactMap { entry -> UUID? in
             guard !entry.trashed else { return nil }
             do {
-                guard let link = try link(entry.id), home == nil || includingExternal || link.external != true,
-                      let url = link.availableURL(), link.visible(url,in:home,includingExternal:includingExternal) else { return nil }
+                guard let link = try link(entry.id), home == nil || includingExternal || link.external != true else { return nil }
+                if includingExternal && link.isPausedExternal(entry.id) { return entry.id }
+                guard let url = link.availableURL(), link.visible(url,in:home,includingExternal:includingExternal) else { return nil }
                 return entry.id
             } catch {
                 // The catalog can omit one unreadable link without deleting

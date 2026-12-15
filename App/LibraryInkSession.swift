@@ -4,6 +4,7 @@ import DocumentCore
 import Foundation
 import InkSaving
 import Persistence
+import PDFTiles
 
 /// Each open library has one journal reader and one publisher, even when
 /// multiple scenes have independent NotebookStore connections to the library.
@@ -24,7 +25,9 @@ final class LibraryInkSession {
 
     private init(store: NotebookStore) {
         root = store.root
-        queue = InkSaveQueue(store: store)
+        queue = InkSaveQueue(store: store, reclaimSpace: {
+            await TileRenderer.application.reclaimSpaceForInk()
+        })
         queue.files.resumeUnpublished(in: store)
         queue.committed.sink { [weak self] change in
             self?.didCommit(change)
@@ -70,6 +73,7 @@ extension LibraryModel {
         inkSession = next.map(LibraryInkSession.session(for:))
         unsaved = 0
         inkStorageFull = false
+        inkCapturePaused = false
         pendingFiles.removeAll()
         blockedReasons.removeAll()
         inkHealth = .healthy
@@ -79,6 +83,13 @@ extension LibraryModel {
             self?.unsaved = count
             if count == 0 { self?.schedulePeerRefresh() }
         }.store(in: &inkSubscriptions)
+        // Deliver after the current stroke callback returns. Finishing input
+        // synchronously inside enqueue would submit the same active pen twice.
+        queue.$capturePaused.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self, weak queue] paused in
+            guard let self, let queue, self.inkSession?.queue === queue, paused == queue.capturePaused else { return }
+            if paused { self.readerViewport?.finishInkBeforePausing() }
+            self.inkCapturePaused = paused
+        }.store(in: &inkSubscriptions)
         queue.$storageFull.removeDuplicates().sink { [weak self] full in
             self?.inkStorageFull = full
         }.store(in: &inkSubscriptions)
@@ -87,6 +98,10 @@ extension LibraryModel {
         }.store(in: &inkSubscriptions)
         queue.files.$blockedReasons.removeDuplicates().sink { [weak self] reasons in
             self?.blockedReasons = reasons
+            self?.reconcileConflictCopies()
+        }.store(in: &inkSubscriptions)
+        queue.files.events.sink { [weak self] event in
+            if case let .blocked(document) = event { self?.refreshConflictBranch(document) }
         }.store(in: &inkSubscriptions)
         queue.$health.removeDuplicates().sink { [weak self] health in
             self?.inkHealth = health
@@ -121,6 +136,7 @@ extension LibraryModel {
 
     func updateSyncStatus(_ id: UUID, blocked: String?, unpublished: Bool) {
         inkSession?.queue.files.updateBlock(id, reason: blocked)
+        if blocked != nil { refreshConflictBranch(id) }
         if blocked == nil && unpublished && !pendingFiles.contains(id) { inkSession?.queue.files.request(id) }
     }
 

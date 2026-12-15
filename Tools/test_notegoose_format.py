@@ -94,6 +94,26 @@ class PortableFormat(unittest.TestCase):
         writer.pack(self.src, self.out)
         self.assertNotIn("pageInkClocks", split(self.out, ng.EXPORT)[0])
 
+    def test_per_page_clock_references_require_v14_even_with_valid_checksums(self):
+        cloud = shutil.copytree(WORK, self.root / "Clocks.notegoose")
+        manifest = cloud / "Manifest.ng"
+        header = plistlib.loads(manifest.read_bytes()[32:])
+        page = header["document"]["pages"][0]["id"]
+        clock = plistlib.dumps([], fmt=plistlib.FMT_BINARY)
+        sha = hashlib.sha256(clock).hexdigest()
+        (cloud / "Objects" / sha).write_bytes(clock)
+        for version in (6, 12, 13):
+            for refs in ({page: {"sha256": sha, "size": len(clock)}}, {}):
+                with self.subTest(version=version, refs=refs):
+                    raw = plistlib.dumps(dict(header, version=version, pageInkClocks=refs),
+                                         fmt=plistlib.FMT_BINARY)
+                    record = hashlib.sha256(raw).digest() + raw
+                    manifest.write_bytes(record)
+                    with self.assertRaisesRegex(ValueError, "requires manifest v14"):
+                        ng.extract(cloud, self.src)
+                    self.assertFalse(self.src.exists())
+                    self.assertEqual(manifest.read_bytes(), record)
+
     def test_v16_exports_only_visible_records_and_accepts_the_audio_clock(self):
         cloud = shutil.copytree(WORK, self.root / "Working.notegoose")
         manifest = cloud / "Manifest.ng"

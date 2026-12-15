@@ -1,6 +1,7 @@
 import Compression
 import CoreGraphics
 import CryptoKit
+import Darwin
 import Foundation
 
 extension TileKey {
@@ -33,6 +34,40 @@ final class DiskTiles {
     private var entries = [String: Entry]()
     private var indexed = false
     private var identities = [URL: String]()
+
+    private var resumeWritesAt: ContinuousClock.Instant?
+
+    // A cold renderer may not have indexed its cache yet. Never perform the
+    // normal full scan or create folders on the journal's out-of-space path.
+    func reclaimForInk() {
+        resumeWritesAt = .now.advanced(by: .seconds(60))
+        let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(150))
+        var candidates: [(String, Date)] = []
+        if indexed {
+            candidates = entries.map { ($0.key, $0.value.accessed) }
+        } else if let listing = files.enumerator(at: directory, includingPropertiesForKeys: [.contentModificationDateKey],
+                                                options: [.skipsSubdirectoryDescendants, .skipsHiddenFiles]) {
+            for case let url as URL in listing.prefix(512) {
+                guard ContinuousClock.now < deadline, !Task.isCancelled else { break }
+                let date = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+                candidates.append((url.lastPathComponent, date ?? .distantPast))
+            }
+        }
+        var reclaimed = 0
+        for (name, _) in candidates.sorted(by: { $0.1 < $1.1 }).prefix(128) {
+            guard reclaimed < 8 * 1024 * 1024, ContinuousClock.now < deadline, !Task.isCancelled else { break }
+            guard name.hasSuffix(".tile"), name.utf8.count == 69,
+                  name.dropLast(5).allSatisfy({ $0.isASCII && $0.isHexDigit }) else { continue }
+            var info = stat()
+            guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                  info.st_mode & S_IFMT == S_IFREG, unlinkat(fd, name, 0) == 0 else { continue }
+            if let entry = entries.removeValue(forKey: name) { bytes -= entry.bytes }
+            reclaimed += Int(info.st_size)
+        }
+    }
 
     func forgetFileIdentities() { identities.removeAll() }
 
@@ -116,6 +151,7 @@ final class DiskTiles {
     }
 
     func write(_ name: String, context: CGContext) throws {
+        if let date = resumeWritesAt, ContinuousClock.now < date { return }
         try prepare()
         guard let source = context.data?.assumingMemoryBound(to: UInt8.self) else { return }
         let bytesIn = context.bytesPerRow*context.height

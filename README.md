@@ -77,7 +77,7 @@ Tap the magnifying glass to search PDF text and recognized handwriting. Handwrit
 
 ## One notebook on two iPads
 
-> **Upgrading from 0.4.2 or earlier?** [Back up your library](#sharing-and-backups) and keep copies of your shared notebooks. Working files saved in v16 require NoteGoose 0.5 or later. For shared notebooks, update every iPad to 0.5.2 before resuming edits. This update keeps the working file format used by 0.5 and 0.5.1.
+> **Upgrading from 0.4.2 or earlier?** [Back up your library](#sharing-and-backups) and keep copies of your shared notebooks. Working files saved in v16 require NoteGoose 0.5 or later. For shared notebooks, update every iPad to 0.5.3 before resuming edits. This update keeps the v16 working file format introduced in 0.5.
 
 1. In Files, put one `.notegoose` notebook in iCloud Drive. If it is already there, leave it in place.
 2. On each iPad, open NoteGoose and tap **the same file** in iCloud Drive. **Import a Copy** creates a separate notebook.
@@ -89,13 +89,13 @@ Tap the magnifying glass to search PDF text and recognized handwriting. Handwrit
 
 ## Saving and syncing
 
-NoteGoose records finished strokes in a private journal on this iPad before adding them to the library. If a write is interrupted, the app retries automatically and replays the journal when the library reopens. A slow file provider can delay syncing while you continue writing. File updates run separately.
+NoteGoose records finished strokes in a private journal on this iPad before adding them to the library. If the journal cannot accept a stroke, NoteGoose tries a separate, verified recovery file. Both paths replay automatically when the library reopens. A slow file provider can delay syncing while you continue writing. File updates run separately.
 
-If a page disappears before a stroke reaches the library, look for the **Recovered page** bookmark. Strokes for a notebook in the trash stay in the journal until you restore it. If the iPad runs out of room for the journal, **keep NoteGoose open** and free up space. Saving resumes automatically.
+If a page disappears before a stroke reaches the library, look for the **Recovered page** bookmark. Strokes for a notebook in the trash stay in the journal until you restore it. NoteGoose can free space by removing cached PDF tiles. If it still cannot save a stroke, and you see a low storage warning, **keep NoteGoose open** and free up space. Saving resumes automatically.
 
-**If sync pauses**, tap the status in the editor or the warning icon in the document browser to open **Saving and Sync**. You can see why the changes could not be merged and try again. For example, a rotation on one iPad may conflict with writing on the other. Back up the library on each iPad and keep a separate copy of the shared file before resolving a conflict.
+**If sync pauses**, reopen the notebook from this iPad’s library to keep writing locally. Your new edits stay on this iPad until syncing resumes. Open **Saving and Sync** to check the reason or retry. For an incompatible page rotation, conflicting recording or missing shared history, NoteGoose tries to keep a separate editable copy of the incoming notebook when the file is complete and copying is allowed. Tap **Open Conflicted Copy** when it appears. The copy belongs to this iPad. It does not resolve the original conflict or send your local changes to other iPads.
 
-**If strokes are only in memory**, keep NoteGoose open. The app will retry. If copying is allowed, you can also use **Recover Strokes** to export readable strokes from one notebook. Open the resulting `.ngexport` to check the writing on blank pages. The recovery file excludes original PDFs, images and recordings. Exporting leaves the original note and its journal in place. Damaged records may be unreadable.
+**If strokes are only in memory**, keep NoteGoose open. The app will retry. If too much unsaved ink accumulates, writing pauses until the strokes are safe. If copying is allowed, you can also use **Recover Strokes** to export readable strokes from one notebook. Open the resulting `.ngexport` to check the writing on blank pages. The recovery file excludes original PDFs, images and recordings. Exporting leaves the original note and its journal in place. Damaged records may be unreadable.
 
 ## Sharing and backups
 

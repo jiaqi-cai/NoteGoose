@@ -191,7 +191,14 @@ extension NotebookFilePackage {
         _ = try NativePackage.validateManifest(manifest)
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
-        let bytes = try encoder.encode(manifest)
+        var bytes = try encoder.encode(manifest)
+        if let opaque = manifest.extraFields {
+            guard var output = try PropertyListSerialization.propertyList(from: bytes, format: nil) as? [String: Any],
+                  let extra = try PropertyListSerialization.propertyList(from: opaque, format: nil) as? [String: Any],
+                  Set(extra.keys).isDisjoint(with: output.keys) else { throw NativePackage.invalid }
+            output.merge(extra) { current, _ in current }
+            bytes = try PropertyListSerialization.data(fromPropertyList: output, format: .binary, options: 0)
+        }
         guard !bytes.isEmpty, bytes.count <= NativePackage.maxManifest else { throw NativePackage.invalid }
         let digest = Data(SHA256.hash(data:bytes))
         return try publishRecord(manifest, bytes: bytes, digest: digest, at: folder, replacing: previous)
@@ -232,6 +239,9 @@ extension NotebookFilePackage {
         if let old { try verifyObjects(old,in:folder) }
         return try NativePackage.withRecords(snapshot,pdf:pdf,image:image,audio:audio) { bytes,entries,files in
             var manifest = try NativePackage.validateManifest(bytes).0
+            if let original = (old ?? base)?.manifest, original.document.id == manifest.document.id {
+                manifest.extraFields = original.extraFields
+            }
             if let pageInkClocks, !pageInkClocks.isEmpty {
                 manifest.pageInkClocks = try writeClocks(pageInkClocks,in:blobs)
                 manifest.inkClock = nil

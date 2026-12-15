@@ -59,7 +59,7 @@ An individual notebook snapshot excludes the library’s version tree, the full 
 - Offsets start at 0 and ranges exclude the upper bound. Ranges contain no extra padding, line breaks or separators. Standard binary property lists start with `bplist00`. The container determines the root object type. Hashes cover the **original bytes**. A digest prefix occupies 32 bytes. A digest stored as text in a record consists of 64 lowercase ASCII hexadecimal digits. Object keys and filenames are case-sensitive. Digests detect inconsistencies and provide neither encryption nor authentication.
 - A trailing `?` denotes an optional key. Arrays preserve order. Sets are encoded as arrays whose element order has no meaning. Dictionary key order carries no application semantics. Different encodings of the same plist value can still yield different digests. UUIDs use the standard uppercase, hyphenated 8-4-4-4-12 form. Integers have signed 64-bit semantics. Length prefixes use big-endian UInt64. Never treat a boolean as an integer. A Double must be finite.
 - A `Point` is `{x,y}` and a `Box` is `{x,y,width,height}`. All measurements use points. Dimensions must be positive. The model places the origin at the top left of the page. Coordinates increase to the right and downward. Page rotations use degrees and object rotations use radians. See [INK.md](docs/format/INK.md) for coordinate transforms.
-- Files are independent of app accounts, database row IDs and device paths. Never use titles, links or arbitrary strings from an archive as output paths. Stop and preserve the original if you encounter an unknown container version, record type or required semantic feature. Readers and writers must preserve unrecognized optional data and report an error if they cannot safely rewrite it. When the app decodes a file into its known model and saves it again, it may discard fields added by third parties.
+- Files are independent of app accounts, database row IDs and device paths. Never use titles, links or arbitrary strings from an archive as output paths. Stop and preserve the original if you encounter an unknown container version, record type or required semantic feature. Readers and writers must preserve unrecognized optional data and report an error if they cannot safely rewrite it. When the same working package is updated, NoteGoose preserves unknown optional top-level manifest values. This does not guarantee preservation of extensions inside pages, nested records or a new export.
 
 ### Working package
 
@@ -236,7 +236,11 @@ A greater visibility counter wins, then a greater hybrid logical time, then a gr
 
 ## Page structure
 
-NoteGoose 0.5.2 reads earlier notebooks and writes page history to v16 working packages. Older readers must reject v16. To render a notebook, follow the ordered pages in `document.pages` and the matching `page` entries. Never append pages from the recovery history to that list.
+**Compatibility policy.** The current working format is v16. Changes that affect how a reader interprets, merges or deletes content require a version gate. An older writer must preserve the original and refuse to rewrite versions beyond its supported range. Optional, self-contained top-level values are carried forward when updating the same working package. Use a higher format version for new semantics, including any new references to content or resources.
+
+The upgrade suite reads working files produced by 0.1 through 0.5.2, writes an additional page and stroke and checks the result in an empty library. An absent ink timestamp is interpreted as zero only in the older single-block and bare page-register layouts. A malformed timestamp, a missing modern timestamp or a per-page clock below v14 fails validation. Opening a document alone does not require rewriting it to the latest format.
+
+NoteGoose writes page history to v16 working packages. Older readers must reject v16. To render a notebook, follow the ordered pages in `document.pages` and the matching `page` entries. Never append pages from the recovery history to that list.
 
 The `pageStructure` reference points to a binary plist in `Objects/<sha256>`, outside the ordered entry stream. Verify its length and digest before use. If a transfer is incomplete, wait for the missing objects before merging or writing. A format 1 archive contains the following fields.
 

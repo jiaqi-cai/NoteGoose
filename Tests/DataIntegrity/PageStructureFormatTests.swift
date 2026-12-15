@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import CryptoKit
 import DocumentCore
 import NativeDocumentIO
 import NativeDocumentReader
@@ -58,6 +59,39 @@ final class PageStructureFormatTests: XCTestCase {
         let copiedData = try XCTUnwrap(try NotebookFilePackage.readPageStructure(copied.manifest, in: staging))
         XCTAssertEqual(copiedData, archiveData)
         XCTAssertEqual(copied.manifest.version, 16)
+    }
+
+    func testUnknownOptionalTopLevelMetadataSurvivesIncrementalAndStagedRewrites() throws {
+        let root = try NativePackage.directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("Future.notegoose")
+        let (_, snapshot, archive) = try fixture()
+        let writer = UUID()
+        _ = try NotebookFilePackage.write(snapshot, at: file, replacing: nil, writer: writer,
+            position: nil, pdf: { _ in root }, image: { _ in root }, audio: { _ in root }, pageStructure: archive)
+        func raw() throws -> [String: Any] {
+            let data = try NotebookFilePackage.verifiedRecord(file).0
+            return try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        }
+        let extra: NSDictionary = ["custom": Data([0, 3, 255]), "tags": ["a", "b"], "active": true]
+        var index = try raw()
+        index["probeUnknownField"] = extra
+        let bytes = try PropertyListSerialization.data(fromPropertyList: index, format: .binary, options: 0)
+        try (Data(SHA256.hash(data: bytes)) + bytes).write(to: file.appendingPathComponent("Manifest.ng"), options: .atomic)
+        let before = try NotebookFilePackage.read(file)
+        let updated = try NotebookFilePackage.update(before, at: file, pages: snapshot.pages, revision: 4,
+            cues: nil, writer: writer, position: nil, pageStructure: archive)
+        XCTAssertEqual(try raw()["probeUnknownField"] as? NSDictionary, extra)
+        let stage = root.appendingPathComponent("Stage")
+        let staged = try NotebookFilePackage.write(snapshot, at: stage, replacing: nil, writer: writer,
+            position: nil, pdf: { _ in root }, image: { _ in root }, audio: { _ in root },
+            pageStructure: archive, stagingAgainst: updated)
+        _ = try NotebookFilePackage.installStaged(stage, digest: staged.digest, replacing: updated, at: file)
+        XCTAssertEqual(try raw()["probeUnknownField"] as? NSDictionary, extra)
+        let final = try NotebookFilePackage.read(file)
+        XCTAssertEqual(final.manifest.version, 16)
+        XCTAssertEqual(final.manifest.document, snapshot.document)
+        try NotebookFilePackage.verifyObjects(final, in: file)
     }
 
     func testV15PackageHasNoPageStructureAndV15WithStructureIsRejected() throws {

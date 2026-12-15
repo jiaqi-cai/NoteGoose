@@ -111,6 +111,11 @@ public actor TileRenderer: PDFRenderBackend {
     }
     private var costly = Set<SourcePage>()
 
+    /// Throttle disk writes even if the cache was empty when storage ran out.
+    public func reclaimSpaceForInk() {
+        disk?.reclaimForInk()
+    }
+
     public func purge() {
         generation &+= 1
         entries.removeAll(); costly.removeAll(); bytes = 0

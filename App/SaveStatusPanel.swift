@@ -56,16 +56,25 @@ struct SaveStatusPanel: View {
                 if library.inkStorageFull || library.inkHealth != .healthy || library.quarantinedInk > 0 {
                     recoverySection
                 }
+                if library.inkCapturePaused {
+                    Text("书写已暂停，保存后自动恢复")
+                }
                 ForEach(blocked) { entry in
                     Section(entry.title) {
-                        Label("此笔记的同步已暂停", systemImage: "icloud.slash")
+                        Label("可在本机继续书写，同步已暂停", systemImage: "icloud.slash")
                         if let reason = library.blockedReasons[entry.id] {
                             Text(Bundle.main.localizedString(forKey: reason,
                                 value: String(localized: "暂时无法安全合并这份笔记。"), table: nil))
                                 .font(.callout)
                         }
-                        Text("请分别备份各台 iPad 的资料库，并保留共享文稿副本。")
-                            .font(.footnote).foregroundStyle(.secondary)
+                        if let copy = library.conflictCopies[entry.id],
+                           library.catalog.entries.contains(where: { $0.id == copy && !$0.trashed }) {
+                            Button("打开冲突副本", systemImage: "doc.on.doc") {
+                                dismiss()
+                                Task { await library.openEntry(copy) }
+                            }
+                            .disabled(library.working)
+                        }
                         Button("重试同步", systemImage: "arrow.clockwise") {
                             notice = nil
                             Task { await library.retryWorkingFile(entry.id) }

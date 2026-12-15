@@ -46,6 +46,14 @@ package enum NativePackage {
         // dropping the archive.
         package var pageStructure: ClockEntry? = nil
 
+        // Opaque top-level metadata is preserved on updates to this working
+        // package only. It is never interpreted as an entry, URL or file path.
+        package var extraFields: Data?
+        enum CodingKeys: String, CodingKey {
+            case version, document, revision, entries, audio, tags, cues, fileWriter, readingPosition
+            case pageInkClocks, inkClock, pageStructure
+        }
+
         package func supportsColors(of page:CommittedPage) -> Bool {
             version >= NativePackage.customColorVersion || !NativePackage.hasCustomColors(page)
         }
@@ -67,6 +75,9 @@ package enum NativePackage {
     package static let maxManifest = 16*1024*1024
     package static let maxPage = 128*1024*1024
     package static let customColorVersion = 13
+    // v14 introduced per-page references. The writer uses v15 for wrapped
+    // registers with hybrid timestamps, but old bare registers remain valid.
+    private static let minimumPageClockVersion = 14
     package static let pageClockVersion = 15
     package static let pageStructureVersion = 16
     package static let audioClockPage = UUID(uuidString:"00000000-0000-0000-0000-00000000A0D0")!
@@ -82,10 +93,36 @@ package enum NativePackage {
         value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
+    private struct Envelope: Decodable {
+        private struct Key: CodingKey {
+            let stringValue: String
+            let intValue: Int? = nil
+            init?(intValue: Int) { return nil }
+            init?(stringValue: String) { self.stringValue = stringValue }
+        }
+        let manifest: Manifest
+        let additional: Set<String>
+        init(from decoder: Decoder) throws {
+            manifest = try Manifest(from: decoder)
+            let keys = try decoder.container(keyedBy: Key.self).allKeys
+            additional = Set(keys.map(\.stringValue).filter { Manifest.CodingKeys(rawValue: $0) == nil })
+        }
+    }
+
     package static func validateManifest(_ data:Data) throws -> (Manifest,UInt64) {
         guard !data.isEmpty,data.count <= maxManifest else { throw invalid }
-        let manifest = try PropertyListDecoder().decode(Manifest.self,from:data)
-        return (manifest,try validateManifest(manifest))
+        let decoded = try PropertyListDecoder().decode(Envelope.self, from: data)
+        var manifest = decoded.manifest
+        let size = try validateManifest(manifest)
+        // Ordinary publications never need to materialize an untyped plist.
+        if !decoded.additional.isEmpty {
+            guard let raw = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+            else { throw invalid }
+            let extra = raw.filter { decoded.additional.contains($0.key) }
+            guard extra.count == decoded.additional.count else { throw invalid }
+            manifest.extraFields = try PropertyListSerialization.data(fromPropertyList: extra, format: .binary, options: 0)
+        }
+        return (manifest, size)
     }
 
     package static func validateManifest(_ manifest:Manifest) throws -> UInt64 {
@@ -103,6 +140,7 @@ package enum NativePackage {
             bytes += UInt64(entry.size)
         }
         if let clocks = manifest.pageInkClocks {
+            guard manifest.version >= minimumPageClockVersion else { throw invalid }
             let pages = Set(manifest.document.pages.map { $0.id.uuidString })
             guard manifest.inkClock == nil, clocks.count <= pages.count + 1 else { throw invalid }
             var hashes = Set<String>()

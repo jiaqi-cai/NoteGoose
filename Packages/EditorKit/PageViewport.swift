@@ -1333,6 +1333,13 @@ public final class PageViewport: UIViewController, UIScrollViewDelegate, UIPenci
     public func resumeInlineTextEditing() {
         activeTextSurface?.resumeEditing()
     }
+    /// A pressure pause disables touch handling. Finalize actual samples
+    /// before UIKit can cancel the active touch in any visible canvas.
+    public func finishInkBeforePausing() {
+        writingLens?.finishInput()
+        for surface in Array(surfaces.values) { surface.ink.finishLensInput() }
+    }
+
     public func finishInput() {
         writingLens?.finishInput()
         writingLens?.paper.cancelTiles()

@@ -768,6 +768,7 @@
 "插入" = "Insert";
 
 "冲突副本" = "Conflicted Copies";
+"打开冲突副本" = "Open Conflicted Copy";
 "Handwritten notes and document markup for iPad." = "Handwritten notes and document markup for iPad.";
 "Your notes. Your way." = "Your notes. Your way.";
 "笔颜色" = "Pen Color";
@@ -780,7 +781,7 @@
 
 "同步前的笔迹" = "Ink before sync";
 "自动备份" = "Automatic Backup";
-"最近备份：" = "Latest backup: ";
+"最近备份：%@" = "Latest backup: %@";
 "成功备份后只保留最近 7 份，旧备份会自动删除。手动放入备份文件夹的其他文件不受影响。" = "Keep the seven most recent automatic backups. Older app-created backups are deleted. Other files you put in the folder are left alone.";
 "存储空间不足，清理后会自动保存" = "Storage is full. Saving will resume when you free up space.";
 "清理前请不要关闭 App" = "Keep the app open until you free up space.";
@@ -792,6 +793,8 @@
 "已选择 %lld 项" = "%lld items selected";
 "部分笔迹仅在内存中，请保持 App 打开" = "Some strokes are only in memory. Keep NoteGoose open.";
 "此笔记的同步已暂停" = "Sync paused for this note";
+"可在本机继续书写，同步已暂停" = "Sync is paused. You can keep writing on this device.";
+"书写已暂停，保存后自动恢复" = "Writing is paused. It will resume automatically when your strokes are saved.";
 "本机日志待处理，正在重试" = "Strokes are in the local journal. Retrying the save.";
 "资料库有 1 笔待恢复" = "1 stroke in the library needs recovery";
 "资料库有 %lld 笔待恢复" = "%lld strokes in the library need recovery";

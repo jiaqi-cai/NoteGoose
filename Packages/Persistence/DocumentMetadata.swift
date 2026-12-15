@@ -118,7 +118,7 @@ extension DocumentMetadata {
                         guard let fields = history.metadata, !fields[keyPath: clock].values.isEmpty else { return true }
                         return fields[keyPath: original] == hash
                     }) else {
-                        throw SyncBlockedError("封面或目录存在无法自动合并的修改，已保留两端文稿")
+                        throw SyncBlockedError("封面或目录存在无法自动合并的修改，已保留两端文稿", preservesBranch: true)
                     }
                 }
                 return winner.0
@@ -130,7 +130,7 @@ extension DocumentMetadata {
                 }
                 if third == nil && localUnchanged { return theirs }
             }
-            throw SyncBlockedError("封面或目录存在无法自动合并的修改，已保留两端文稿")
+            throw SyncBlockedError("封面或目录存在无法自动合并的修改，已保留两端文稿", preservesBranch: true)
         }
         return Self(cover: try resolve(\.cover, \.cover, \.initialCover, hashOf: DocumentMetadataClocks.fingerprint),
                     outline: try resolve(\.outline, \.outline, \.initialOutline, hashOf: DocumentMetadataClocks.outlineFingerprint))
@@ -150,7 +150,7 @@ extension SyncPageState {
         if unchangedDisk || pages.allSatisfy({ $0.page == first }) { return first }
         guard let chosen = geometry.display, pages.contains(where: { $0.page == chosen }),
               geometry.candidates.allSatisfy({ $0.value == chosen }) else {
-            throw SyncBlockedError("页面几何不同且暂时无法安全合并，已保留本机与原文稿")
+            throw SyncBlockedError("页面几何不同且暂时无法安全合并，已保留本机与原文稿", preservesBranch: true)
         }
         return chosen
     }
@@ -171,6 +171,6 @@ extension SyncPageState {
             }
             if observed { return index }
         }
-        throw SyncBlockedError("页面几何不同且暂时无法安全合并，已保留本机与原文稿")
+        throw SyncBlockedError("页面几何不同且暂时无法安全合并，已保留本机与原文稿", preservesBranch: true)
     }
 }
