@@ -38,11 +38,11 @@ public final class PageViewport: UIViewController, UIScrollViewDelegate, UIPenci
     private var horizontal = PageAxisAlignment.center, vertical = PageAxisAlignment.center
     private var axis = ReaderScrollAxis.vertical
     private var singlePage = false
-    public var hasActivePageInteraction: Bool { writingLens?.paper.ink.hasActiveInput == true || pencilDown || fittedDrag != nil || scroll.isDragging || scroll.isZooming || scrubPan.state == .began || scrubPan.state == .changed || surfaces.values.contains { $0.ink.hasActiveInput } }
+    public var hasActivePageInteraction: Bool { writingLens?.paper.ink.hasActiveInput == true || pencilDown || fittedDrag != nil || scroll.isDragging || scroll.isZooming || scrubber.engaged || surfaces.values.contains { $0.ink.hasActiveInput } }
     private var pencilDown = false
     private let scrubber = PageScrubHandle()
-    private lazy var scrubPan = UIPanGestureRecognizer(target:self,action:#selector(scrubDocument(_:)))
-    private var scrubStart: CGFloat = 0
+    private lazy var scrubPress = UILongPressGestureRecognizer(target:self,action:#selector(scrubDocument(_:)))
+    private var scrubDrag: PageScrubDrag?
     private var scrubberDismissal:Task<Void,Never>?
     private var showingScrubber = false
     public var pageDockAtRight = false { didSet { if oldValue != pageDockAtRight { updateScrubber() } } }
@@ -78,14 +78,20 @@ public final class PageViewport: UIViewController, UIScrollViewDelegate, UIPenci
     }
     // Keep the thumb clear of the floating page controls at either end.
     private var horizontalDockSpace:CGFloat { min(320,scroll.bounds.width*0.42) }
-    private var scrubTravel:CGFloat { max(1,(horizontalFlow ? scroll.bounds.width-horizontalDockSpace-44 : scroll.bounds.height-145)-64) }
+    private var scrubTravel:CGFloat { (horizontalFlow ? scroll.bounds.width-horizontalDockSpace-44 : scroll.bounds.height-145)-64 }
 
     private func updateScrubber() {
         guard isViewLoaded else { return }
         let range = scrubRange
         scrubber.isHidden = !showingScrubber || singlePage || pencilDown || pinchDensity != nil ||
-            (notebook?.pages.count ?? 0) < 2 || range.span < 1
-        guard !scrubber.isHidden else { return }
+            (notebook?.pages.count ?? 0) < 2 || range.span < 1 || scrubTravel < ScrollGripPill.length
+        guard !scrubber.isHidden else {
+            if scrubber.engaged {
+                scrubber.engaged = false
+                scrubDrag = nil
+            }
+            return
+        }
         let bounds = scroll.bounds
         let offset = horizontalFlow ? scroll.contentOffset.x : scroll.contentOffset.y
         let fraction = min(1,max(0,(offset-range.lower)/range.span))
@@ -100,25 +106,37 @@ public final class PageViewport: UIViewController, UIScrollViewDelegate, UIPenci
         scroll.bringSubviewToFront(scrubber)
     }
 
-    @objc private func scrubDocument(_ gesture:UIPanGestureRecognizer) {
+    private var singleScrubTouch: Bool {
+        scrubPress.numberOfTouches == 1 && (scroll.pinchGestureRecognizer?.numberOfTouches ?? 0) < 2
+    }
+
+    private func finishScrub() {
+        guard scrubber.engaged else { return }
+        let moved = scrubDrag?.moved == true
+        scrubDrag = nil
+        scrubber.engaged = false
+        dismissScrubberAfterScroll()
+        if moved { checkpoint() }
+    }
+
+    @objc private func scrubDocument(_ gesture:UILongPressGestureRecognizer) {
+        // The scroll view's bounds move with the document. Measure in a fixed space.
+        let location = gesture.location(in:scroll.superview)
         switch gesture.state {
         case .began:
             scroll.stopScrollingAndZooming()
-            scrubStart = horizontalFlow ? scroll.contentOffset.x : scroll.contentOffset.y
+            scrubDrag = PageScrubDrag(origin:location,offset:horizontalFlow ? scroll.contentOffset.x : scroll.contentOffset.y,
+                                      horizontal:horizontalFlow)
             scrubber.engaged = true
             setScrubberVisible(true)
-            fallthrough
         case .changed:
-            let delta = gesture.translation(in:scroll.superview)
-            let range = scrubRange
-            let value = min(range.lower+range.span,max(range.lower,scrubStart+(horizontalFlow ? delta.x : delta.y)*range.span/scrubTravel))
+            guard singleScrubTouch else { finishScrub(); return }
+            guard let value = scrubDrag?.offset(at:location,range:scrubRange,travel:scrubTravel) else { return }
             var point = scroll.contentOffset
             if horizontalFlow { point.x = value } else { point.y = value }
             scroll.setContentOffset(point,animated:false)
         case .ended,.cancelled,.failed:
-            scrubber.engaged = false
-            dismissScrubberAfterScroll()
-            checkpoint()
+            finishScrub()
         default: break
         }
     }
@@ -126,15 +144,14 @@ public final class PageViewport: UIViewController, UIScrollViewDelegate, UIPenci
     private func pencilContact(_ down: Bool) {
         guard pencilDown != down else { return }
         pencilDown = down
+        scrubPress.isEnabled = !down
         if down {
-            scrubPan.isEnabled = false
             setScrubberVisible(false)
             pagePan = nil
             pageAfterDrag = nil
             toolEdgeDirection = nil
             scroll.stopScrollingAndZooming()
         }
-        scrubPan.isEnabled = !down
         scroll.panGestureRecognizer.isEnabled = !down
         scroll.pinchGestureRecognizer?.isEnabled = !down
         fittedTurnPan.isEnabled = !down
@@ -427,6 +444,8 @@ public final class PageViewport: UIViewController, UIScrollViewDelegate, UIPenci
         scroll.addGestureRecognizer(fittedTurnPan)
         scroll.showsVerticalScrollIndicator = false
         scroll.showsHorizontalScrollIndicator = false
+        // A status-bar tap would scroll the entire notebook back to its first page.
+        scroll.scrollsToTop = false
         setScrubberVisible(false)
         toolEdgePan.allowedTouchTypes = [NSNumber(value:UITouch.TouchType.direct.rawValue)]
         toolEdgePan.maximumNumberOfTouches = 1
@@ -443,11 +462,13 @@ public final class PageViewport: UIViewController, UIScrollViewDelegate, UIPenci
         scrubber.step = { [weak self] direction in
             self?.turn(by:direction)
         }
-        scrubPan.allowedTouchTypes = [NSNumber(value:UITouch.TouchType.direct.rawValue)]
-        scrubPan.maximumNumberOfTouches = 1
-        scrubPan.delegate = self
-        scroll.addGestureRecognizer(scrubPan)
-        scroll.panGestureRecognizer.require(toFail:scrubPan)
+        // A swipe should pan the paper even if it starts directly on the thumb.
+        scrubPress.allowedTouchTypes = [NSNumber(value:UITouch.TouchType.direct.rawValue)]
+        scrubPress.minimumPressDuration = 0.22
+        scrubPress.allowableMovement = PageScrubDrag.movementTolerance
+        scrubPress.delegate = self
+        scroll.addGestureRecognizer(scrubPress)
+        scroll.panGestureRecognizer.require(toFail:scrubPress)
     }
 
     public func show(_ note: Notebook, url: URL?, restoring anchor: ReadingPosition?, brush: Brush,
@@ -1182,8 +1203,11 @@ public final class PageViewport: UIViewController, UIScrollViewDelegate, UIPenci
         if gestureRecognizer === fittedTurnPan {
             return usesFittedTurn && !pencilDown && pinchDensity == nil && touch.type == .direct
         }
-        if gestureRecognizer === scrubPan {
-            return touch.type == .direct && !scrubber.isHidden && scrubber.frame.contains(touch.location(in:scroll))
+        if gestureRecognizer === scrubPress {
+            guard touch.type == .direct, scrubber.acceptsTouch(at:touch.location(in:scrubber)) else { return false }
+            // Give a press near the end of the visibility timeout time to complete.
+            dismissScrubberAfterScroll()
+            return true
         }
         guard gestureRecognizer === toolEdgePan, singlePage, scroll.panGestureRecognizer.minimumNumberOfTouches > 1,
               touch.type == .direct, let notebook else { return false }
@@ -1196,6 +1220,9 @@ public final class PageViewport: UIViewController, UIScrollViewDelegate, UIPenci
         return toolEdgeDirection != nil
     }
     public func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === scrubPress {
+            return singleScrubTouch && scrubber.acceptsTouch(at:scrubPress.location(in:scrubber))
+        }
         if gestureRecognizer === fittedTurnPan {
             let v = fittedTurnPan.velocity(in:scroll)
             return usesFittedTurn && pinchDensity == nil && (horizontalFlow ? abs(v.x) > abs(v.y)*1.15 : abs(v.y) > abs(v.x)*1.15)
@@ -1384,6 +1411,9 @@ public final class PageViewport: UIViewController, UIScrollViewDelegate, UIPenci
 /// Visual grip only. The parent recognizes direct-touch drags without intercepting Pencil hits.
 @MainActor private final class PageScrubHandle: UIView {
     private let pill = ScrollGripPill()
+    func acceptsTouch(at point:CGPoint) -> Bool {
+        !isHidden && bounds.contains(point) && pill.frame.insetBy(dx:-5,dy:-5).contains(point)
+    }
     private let pageLabel = UILabel()
     private var shownPage = 0, shownCount = 0
     var leftEdge = false { didSet { if oldValue != leftEdge { setNeedsLayout() } } }

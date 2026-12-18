@@ -77,7 +77,7 @@ Tap the magnifying glass to search PDF text and recognized handwriting. Handwrit
 
 ## One notebook on two iPads
 
-> **Upgrading from 0.4.2 or earlier?** [Back up your library](#sharing-and-backups) and keep copies of your shared notebooks. Working files saved in v16 require NoteGoose 0.5 or later. For shared notebooks, update every iPad to 0.5.3 before resuming edits. This update keeps the v16 working file format introduced in 0.5.
+> **Upgrading from 0.4.2 or earlier?** [Back up your library](#sharing-and-backups) and keep copies of your shared notebooks. Working files saved in v16 require NoteGoose 0.5 or later. For shared notebooks, update every iPad to 0.5.4 before resuming edits. This update keeps the v16 working file format introduced in 0.5.
 
 1. In Files, put one `.notegoose` notebook in iCloud Drive. If it is already there, leave it in place.
 2. On each iPad, open NoteGoose and tap **the same file** in iCloud Drive. **Import a Copy** creates a separate notebook.

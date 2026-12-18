@@ -82,7 +82,7 @@ struct CloudVersion {
 }
 
 /// A decoded clock is split per page for publication. The private binding keeps
-/// one compact envelope; the package stores one immutable object per page.
+/// one compact envelope; only pages with merge history need a clock object.
 struct ClockArchive {
     let pages:[String:Data]
     let binding:Data?
@@ -246,8 +246,18 @@ extension NotebookStore {
         }
     }
 
+    // The two empty layer arrays are implicit before the first edit. Giving
+    // them a fresh local timestamp could override a lock arriving from a peer.
+    private static let emptyLayers: Data? = {
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        return try? encoder.encode([LayerRef]())
+    }()
+
     private func objectValues(_ objects:[String:Data], prior:PageObjects, local:Bool,
                               deleted:Set<String> = [], now: inout Int64) throws -> PageObjects {
+        if prior.isEmpty, deleted.isEmpty, objects.count == 2, let empty = Self.emptyLayers,
+           objects["order"] == empty, objects["locks"] == empty { return [:] }
         var records = prior
         for (key,data) in objects {
             let hash = Data(SHA256.hash(data:data))
@@ -504,8 +514,24 @@ extension NotebookStore {
         return DecodedClocks(strokes:clock,objects:[:])
     }
 
+    // Older writers assigned distinct times even to untouched pages. Only
+    // discard the original empty pair. A later return to an empty value, a
+    // deleted object, or an erased stroke still carries merge history.
+    private static func compactObjects(_ objects: ObjectClocks, ink: InkClock) -> ObjectClocks {
+        let emptyHash = emptyLayers.map { Data(SHA256.hash(data: $0)) }
+        return objects.filter { page, stamps in
+            guard !stamps.isEmpty else { return false }
+            guard page != audioClockPage, ink[page]?.isEmpty != false, stamps.count == 2,
+                  let order = stamps["order"], let locks = stamps["locks"], let emptyHash else { return true }
+            return [order, locks].contains {
+                $0 != InkStamp(position: 0, generation: 0, hash: emptyHash, time: $0.time)
+            }
+        }
+    }
+
     func encodeClock(_ clock:InkClock, objects:ObjectClocks = [:],
                      reusing blobs: [String: Data]? = nil, decoded: DecodedClocks? = nil) throws -> ClockArchive {
+        let objects = Self.compactObjects(objects, ink: clock)
         var pages = [String:Data]()
         var pageIDs = Set(clock.keys).union(objects.keys)
         pageIDs.remove(Self.audioClockPage)
@@ -724,7 +750,8 @@ extension NotebookStore {
                           try !hasPending(for: id) else { return false }
                     try bind(id,at:url,writer:binding.writer,digest:binding.digest,revision:binding.revision,
                              fileDocumentID:id,fileRevision:binding.fileRevision,retired:binding.retired,
-                             external:true,inkClock:binding.inkClock,metadata:state.manifest.document,replacing:binding)
+                             external:true,inkClock:binding.inkClock,metadata:state.manifest.document,
+                             publication:binding.publication,replacing:binding)
                 }
                 return true
             }
@@ -828,7 +855,8 @@ extension NotebookStore {
                                                    hasPendingTarget: old != nil) else { return nil }
         return try commitPublication(id, at: url, actual: actual, binding: binding, disk: disk,
             local: plan.localRevision, revision: plan.revision, clock: plan.archive.binding,
-            changed: plan.changed, replacing: old) { folder in
+            changed: plan.changed, replacing: old, baseClock: remote?.state?.clock,
+            targetClock: plan.mergedState.clock, resolvingConflict: peer != nil) { folder in
                 try NotebookFilePackage.write(plan.snapshot.value, at: folder, replacing: nil, writer: binding.writer,
                     position: plan.snapshot.readingPosition, pdf: asset, image: imageURL, audio: audioURL,
                     pageInkClocks: plan.archive.pages, pageStructure: plan.snapshot.structureData,
@@ -1028,7 +1056,14 @@ extension NotebookStore {
             received = max(received,1)
             changed.formUnion(note.pages.map(\.id))
         }
-        if legacy {
+        let archive = try encodeClock(combined,objects:combinedObjects,reusing:blobs,decoded:remote)
+        // A v16 book can have shared structure history but no ink or object
+        // registers at all. There is then no stroke suffix to authenticate.
+        let emptyV16 = (archive.pages.isEmpty || (common == 0 && oldRemote.isEmpty && !oldLocal.isEmpty &&
+            remote.objects.isEmpty && other.objects.isEmpty && remote.strokes.isEmpty && other.strokes.isEmpty)) &&
+            remoteStructure?.state != nil &&
+            (peer == nil || peer?.structure?.state != nil)
+        if legacy && !emptyV16 {
             // A pre-clock writer only provides a safe bridge if both tails
             // balance exactly against one common revision, and every departing
             // local stroke has an uninterrupted addStroke in local history.
@@ -1050,7 +1085,6 @@ extension NotebookStore {
                 guard try db.query("SELECT 1 FROM stroke_order WHERE stroke=?",[.text(stroke.uuidString)],read:{_ in true}).isEmpty else { return nil }
             }
         }
-        let archive = try encodeClock(combined,objects:combinedObjects,reusing:blobs,decoded:remote)
         guard local < Int.max-received else { throw NativePackage.invalid }
         let revision = max(local+received,manifest.revision,peer?.state.manifest.revision ?? 0)
         let versions = try mergeVersions(id, file: file, disk: manifest, peer: peer,
@@ -1069,12 +1103,21 @@ extension NotebookStore {
         }
         let projection = try projectedStructureArchive(note: note, revision: revision, state: mergedState,
             pages: projected, audio: mergedClips, cues: mergedCues, reusing: remoteStructure)
+        // Older peers can recreate the default pairs. Never republish just
+        // to remove them, or the two writers could keep waking each other.
+        let remoteObjects = Self.compactObjects(remote.objects, ink: remote.strokes)
         let shouldWrite = !updates.isEmpty || mergedClips != (manifest.audio ?? []) ||
             mergedCues != (manifest.cues ?? []) || remoteStructure?.state != mergedState ||
-            ((combined != remote.strokes || combinedObjects != remote.objects) &&
+            ((combined != remote.strokes || archive.objects != remoteObjects) &&
              (diskHasClock || local != binding.revision || peer != nil))
+        var checkpoint = archive.binding
+        if !shouldWrite, remoteObjects.count != remote.objects.count, let blobs {
+            checkpoint = Self.clockMagic + (try encoder.encode(blobs))
+        }
         return try commitPublication(id, at: url, actual: file, binding: binding, disk: disk, local: local,
-            revision: revision, clock: archive.binding, changed: changed, replacing: old) { folder in
+            revision: revision, clock: checkpoint, changed: changed, replacing: old,
+            baseClock: remoteStructure?.state?.clock, targetClock: mergedState.clock,
+            resolvingConflict: peer != nil) { folder in
                 guard shouldWrite else { return disk }
                 let structure = try structurePublicationData(for: projection, audio: mergedClips)
                 return try NotebookFilePackage.update(disk, at: file, pages: updates, revision: revision,

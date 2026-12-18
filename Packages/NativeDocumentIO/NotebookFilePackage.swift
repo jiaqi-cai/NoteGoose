@@ -99,8 +99,14 @@ extension NotebookFilePackage {
 
     /// Keep sync metadata with its generation of pages.
     package static func replacedObjects(from previous: State, by current: State) -> [NativePackage.Entry] {
-        let live = Set(allObjects(current.manifest).map(\.sha256))
-        return allObjects(previous.manifest).filter { !live.contains($0.sha256) }
+        unreferenced(allObjects(previous.manifest), by: current)
+    }
+
+    /// Includes merge clocks and page history, which are not ordinary entries.
+    package static func unreferenced(_ candidates: [NativePackage.Entry], by state: State) -> [NativePackage.Entry] {
+        guard !candidates.isEmpty else { return [] }
+        let live = Set(allObjects(state.manifest).map(\.sha256))
+        return candidates.filter { !live.contains($0.sha256) }
     }
 
     /// Only the coordinated writer can retire objects, after updating its private binding.

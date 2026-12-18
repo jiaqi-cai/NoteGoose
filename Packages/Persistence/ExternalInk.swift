@@ -138,8 +138,7 @@ extension NotebookStore {
             }
             try db.transaction { try apply() }
             // Do not retire the provider's objects while accepting a download.
-            let live = Set(manifest.entries.map(\.sha256))
-            let retired = (binding.retired ?? []).filter { !live.contains($0.sha256) }
+            let retired = NotebookFilePackage.unreferenced(binding.retired ?? [], by: remote)
             try bind(id, at: url, writer: binding.writer, digest: remote.digest, revision: mergedRevision,
                      fileDocumentID: id, retired: retired.isEmpty ? nil : retired, external: true,
                      inkClock: bindingClock(for: manifest, in: file), metadata: manifest.document)

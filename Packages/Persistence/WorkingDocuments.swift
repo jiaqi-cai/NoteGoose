@@ -56,6 +56,7 @@ extension NotebookStore {
         var external: Bool? = nil
         // Private to this writer. Never trust an imported package to name files to remove.
         var retired: [NativePackage.Entry]? = nil
+        var publication: ObjectPublicationReceipt? = nil
         var inkClock: Data? = nil
         var blocked: String? = nil
         var conflictDigest: Data? = nil
@@ -112,12 +113,12 @@ extension NotebookStore {
     }
     func bind(_ id: UUID, at url: URL, writer: UUID, digest: Data, revision: Int, fileDocumentID: UUID?,
                       fileRevision: Int? = nil, retired:[NativePackage.Entry]? = nil, external:Bool = false, inkClock:Data? = nil,
-                      metadata: Notebook? = nil, replacing expected: FileLink? = nil) throws {
+                      metadata: Notebook? = nil, publication: ObjectPublicationReceipt? = nil, replacing expected: FileLink? = nil) throws {
         let bookmark = try url.bookmarkData(options:.minimalBookmark,includingResourceValuesForKeys:nil,relativeTo:nil)
         let path = url.standardizedFileURL.resolvingSymlinksInPath().path
         var link = FileLink(bookmark:bookmark,writer:writer,digest:digest,revision:revision,fileRevision:fileRevision ?? revision,
-                            fileDocumentID:fileDocumentID,path:path,external:external ? true : nil,retired:retired,inkClock:inkClock,
-                            metadata:external ? metadata.map(DocumentMetadata.init) : nil)
+                            fileDocumentID:fileDocumentID,path:path,external:external ? true : nil,retired:retired,
+                            publication:publication,inkClock:inkClock,metadata:external ? metadata.map(DocumentMetadata.init) : nil)
         try FileManager.default.createDirectory(at:linksDirectory,withIntermediateDirectories:true)
         // A primary publication can succeed while another NSFileVersion is
         // still unavailable. Only the final version check can lift that pause.
@@ -489,6 +490,7 @@ extension NotebookStore {
             }
             let state: NotebookFilePackage.State
             var clockArchive: ClockArchive?
+            var publishedClock: SyncVersionVector?
             if localRevision == link.revision {
                 let filePosition = try positionInUnchangedPackage(id,published:old)
                 if filePosition == old.manifest.readingPosition {
@@ -507,6 +509,9 @@ extension NotebookStore {
                     let (snapshot, mergeState) = try captureForPublication(id) { try readSnapshot(id) }
                     let position = try readingPosition(for: snapshot.document)
                     let structure = try publicationStructure(snapshot, state: mergeState)
+                    // A Files duplicate switches to its own document ID on
+                    // this write. Its next save can use cloud reconciliation.
+                    if link.external == true { publishedClock = mergeState.clock }
                     let clock = try clockForFullSave(snapshot,from:old,link:link)
                     clockArchive = clock
                     try Self.beforeWorkingFileWrite?()
@@ -515,23 +520,19 @@ extension NotebookStore {
                 }
             }
             if state.digest != link.digest || localRevision != link.revision {
-                // Files outside our Documents tree may be replicated object-by-object.
-                // Keep the preceding object generation through anchor-only writes and restarts.
-                var pending = link.digest == old.digest ? link.retired : nil
-                var expired: [NativePackage.Entry] = []
-                let removed = NotebookFilePackage.replacedObjects(from: old, by: state)
-                if !removed.isEmpty {
-                    expired = pending ?? []
-                    if LocalDocuments.contains(file,in:LocalDocuments.home(for:root)) {
-                        expired.append(contentsOf:removed)
-                        pending = nil
-                    } else {
-                        pending = removed
-                    }
-                }
+                let local = LocalDocuments.contains(file, in: LocalDocuments.home(for: root))
+                let retention = PublicationRetention(binding: link, disk: old, target: state,
+                                                     targetClock: local ? nil : publishedClock)
+                let pending = local || retention.retired.isEmpty ? nil : retention.retired
                 try bind(id,at:url,writer:link.writer,digest:state.digest,revision:localRevision == link.revision ? localRevision : state.manifest.revision,
-                         fileDocumentID:state.manifest.document.id,fileRevision:state.manifest.revision,retired:pending,external:link.external == true,inkClock:clockArchive?.binding ?? state.manifest.inkClock,metadata:state.manifest.document)
-                NotebookFilePackage.retire(expired,after:state,in:file)
+                         fileDocumentID:state.manifest.document.id,fileRevision:state.manifest.revision,retired:pending,
+                         external:link.external == true,inkClock:clockArchive?.binding ?? state.manifest.inkClock,
+                         metadata:state.manifest.document,publication:local ? nil : retention.publication)
+                if local {
+                    NotebookFilePackage.retire(retention.expired + retention.retired, after: state, in: file)
+                } else {
+                    retireExternalObjects(retention, after: state, in: file, binding: link)
+                }
             }
             return []
         }
@@ -703,7 +704,7 @@ extension NotebookStore {
             if location == nil || link.fileDocumentID == nil || external || link.external == true {
                 try bind(id,at:url,writer:link.writer,digest:link.digest,revision:link.revision,
                          fileDocumentID:link.fileDocumentID ?? preferred,fileRevision:link.fileRevision,retired:link.retired,
-                         external:external || (!inHome && link.external == true),inkClock:link.inkClock ?? (try bindingClock(for:state.manifest,in:file)),metadata:state.manifest.document)
+                         external:external || (!inHome && link.external == true),inkClock:link.inkClock ?? (try bindingClock(for:state.manifest,in:file)),metadata:state.manifest.document,publication:link.publication)
             }
             return (state,old,local)
         }
@@ -811,7 +812,7 @@ extension NotebookStore {
             // acknowledge another window's intervening, unpublished edit.
             if before == link.revision, try revision(id) == before + 1 {
                 try bind(id,at:url,writer:link.writer,digest:link.digest,revision:before+1,fileDocumentID:link.fileDocumentID,
-                         fileRevision:link.fileRevision ?? before,retired:link.retired,external:link.external == true,inkClock:link.inkClock,metadata:current)
+                         fileRevision:link.fileRevision ?? before,retired:link.retired,external:link.external == true,inkClock:link.inkClock,metadata:current,publication:link.publication)
             }
         }
         return try notebook(id)

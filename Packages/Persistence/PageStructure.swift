@@ -180,6 +180,9 @@ struct PendingTarget: Codable, Equatable {
     // until the interrupted publication has been acknowledged.
     var snapshot: PendingSnapshot? = nil
     var stage: UUID? = nil
+    // Once Manifest.ng has advanced, recovery can no longer reconstruct
+    // the previous generation by comparing the stage with the provider.
+    var retention: PublicationRetention? = nil
 }
 
 private struct StructurePageContent: Codable {

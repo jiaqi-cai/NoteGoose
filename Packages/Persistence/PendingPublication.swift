@@ -4,6 +4,63 @@ import Foundation
 import NativeDocumentIO
 import NativeDocumentReader
 
+/// Local provenance only. Keep the changed objects, not a second copy of
+/// every page descriptor. A peer may replace these before our next write.
+struct ObjectPublicationReceipt: Codable, Equatable {
+    let clock: SyncVersionVector?
+    let introduced: [NativePackage.Entry]
+    // Give a reactivated generation one additional save, independently of
+    // later undo/redo cycles that reactivate a different generation.
+    let deferred: [NativePackage.Entry]
+}
+
+struct PublicationRetention: Codable, Equatable {
+    let retired: [NativePackage.Entry]
+    let publication: ObjectPublicationReceipt?
+    let expired: [NativePackage.Entry]
+
+    init(binding: NotebookStore.FileLink, disk: NotebookFilePackage.State, target: NotebookFilePackage.State,
+         baseClock: SyncVersionVector? = nil, targetClock: SyncVersionVector? = nil, conflict: Bool = false) {
+        // A higher revision or another writer's word alone cannot prove
+        // ancestry. Never let a fork authorize deleting its sibling's data.
+        let follows: Bool
+        if conflict || binding.blocked != nil {
+            follows = false
+        } else if binding.digest == disk.digest {
+            follows = true
+        } else if let prior = binding.publication?.clock, !prior.values.isEmpty, let baseClock {
+            follows = baseClock != prior && baseClock.includes(prior)
+        } else {
+            follows = false
+        }
+        let previous = follows ? binding.retired ?? [] : []
+        let receipt = follows ? binding.publication : nil
+        let removed = NotebookFilePackage.replacedObjects(from: disk, by: target)
+        if removed.isEmpty {
+            // Accepting another writer's changes or moving an anchor must
+            // neither collect objects nor forget a previous local publication.
+            retired = NotebookFilePackage.unreferenced(previous, by: target)
+            publication = receipt.map {
+                ObjectPublicationReceipt(clock: baseClock ?? $0.clock, introduced: $0.introduced, deferred: $0.deferred)
+            }
+            expired = []
+            return
+        }
+        retired = removed
+        // The old manifest may still be in use on a lagging device. Undo
+        // can even bring an object from our own retirement list back to it.
+        let candidates = previous + (receipt?.introduced ?? [])
+        let older = NotebookFilePackage.unreferenced(candidates, by: disk)
+        let unused = NotebookFilePackage.unreferenced(older, by: target)
+        let reused = unused.count != older.count
+        let deferred = NotebookFilePackage.unreferenced(receipt?.deferred ?? [], by: disk)
+        expired = NotebookFilePackage.unreferenced(deferred, by: target) + (reused ? [] : unused)
+        let introduced = targetClock == nil ? [] : NotebookFilePackage.replacedObjects(from: target, by: disk)
+        publication = targetClock == nil && !reused ? nil : ObjectPublicationReceipt(
+            clock: targetClock, introduced: introduced, deferred: reused ? unused : [])
+    }
+}
+
 extension NotebookStore {
     // A generation is private to this library. A remote manifest can never
     // supply a path, and another writer cannot overwrite an in-flight stage.
@@ -25,6 +82,8 @@ extension NotebookStore {
     func commitPublication(_ id: UUID, at url: URL, actual: URL, binding: FileLink,
                            disk: NotebookFilePackage.State, local: Int, revision: Int,
                            clock: Data?, changed: Set<UUID>, replacing old: PendingTarget?,
+                           baseClock: SyncVersionVector? = nil, targetClock: SyncVersionVector? = nil,
+                           resolvingConflict: Bool = false,
                            prepare: (URL) throws -> NotebookFilePackage.State,
                            apply: () throws -> Void) throws -> Set<UUID> {
         let generation = UUID(), folder = stageURL(generation)
@@ -40,12 +99,14 @@ extension NotebookStore {
             try NativePackage.syncDirectory(root)
         }
         let affected = changed.union(old?.changed ?? [])
+        let retention = PublicationRetention(binding: binding, disk: disk, target: target,
+            baseClock: baseClock, targetClock: targetClock, conflict: resolvingConflict || old != nil)
         let pending = PendingTarget(document: id, writer: binding.writer, baseDigest: disk.digest,
                                     targetDigest: target.digest, targetRevision: revision,
                                     structureHash: target.manifest.pageStructure?.sha256 ?? "",
                                     inkClock: staged ? nil : clock,
                                     changed: affected.sorted { $0.uuidString < $1.uuidString },
-                                    stage: staged ? generation : nil)
+                                    stage: staged ? generation : nil, retention: retention)
         guard try NotebookFilePackage.verifiedDigest(actual) == disk.digest else {
             throw NoteError.invalid("文稿在合并期间改变，请重试")
         }
@@ -127,19 +188,27 @@ extension NotebookStore {
         }
         try NotebookFilePackage.verifyPublication(published, in: actual)
         try interruptPublication(.afterPublishBeforeBind)
-        let replaced = NotebookFilePackage.replacedObjects(from: disk, by: published)
-        let expired = disk.digest == binding.digest ? binding.retired ?? [] : []
-        let retired = replaced.isEmpty ? expired : replaced
+        // Older pending rows do not have a receipt. Only use the objects
+        // we can still account for from the two verified manifests.
+        let retention = pending.retention ?? PublicationRetention(binding: binding, disk: disk, target: published)
         let inkClock = try clock ?? pending.inkClock ?? clockData(published.manifest, in: actual)
         try bind(id, at: url, writer: pending.writer, digest: published.digest, revision: pending.targetRevision,
                  fileDocumentID: id, fileRevision: published.manifest.revision,
-                 retired: retired.isEmpty ? nil : retired, external: true, inkClock: inkClock, metadata: published.manifest.document)
+                 retired: retention.retired.isEmpty ? nil : retention.retired, external: true, inkClock: inkClock,
+                 metadata: published.manifest.document, publication: retention.publication)
         try interruptPublication(.afterBindBeforeClear)
         guard try clearPending(for: id, expectedDigest: pending.targetDigest) else {
             throw NoteError.invalid("有更新的待发布文稿，请重试")
         }
         if let generation = pending.stage { try? FileManager.default.removeItem(at: stageURL(generation)) }
-        if !replaced.isEmpty { NotebookFilePackage.retire(expired, after: published, in: actual) }
+        retireExternalObjects(retention, after: published, in: actual, binding: binding)
+    }
+
+    func retireExternalObjects(_ retention: PublicationRetention, after published: NotebookFilePackage.State,
+                               in actual: URL, binding: FileLink) {
+        guard !retention.expired.isEmpty, binding.blocked == nil, Self.additionalConflictVersions.isEmpty,
+              (NSFileVersion.unresolvedConflictVersionsOfItem(at: actual) ?? []).isEmpty else { return }
+        NotebookFilePackage.retire(retention.expired, after: published, in: actual)
     }
 }
 

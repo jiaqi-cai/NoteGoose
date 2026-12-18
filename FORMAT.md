@@ -2,7 +2,7 @@
 
 **Your notes should outlive the app.** You can read, edit and rebuild an individual notebook independently. You can also extract the original PDFs, stored images and audio, page order, text, stroke samples and vector outlines separately. A compatible implementation can do all of this without launching NoteGoose, contacting a server or obtaining a decryption key.
 
-This specification covers files written by NoteGoose 0.5.3 (build 12). The container signature uses version 1. Notebook manifests support versions 1 through 16. The app uses SQLite schema 33 for notebook content and 3 for reading state. The bundled sample backup retains schemas 32 and 3. These versions are independent. Readers and writers should first verify the file signature, manifest version and resource digests. Start with a copy of your document.
+This specification covers files written by NoteGoose 0.5.4 (build 13). The container signature uses version 1. Notebook manifests support versions 1 through 16. The app uses SQLite schema 33 for notebook content and 3 for reading state. The bundled sample backup retains schemas 32 and 3. These versions are independent. Readers and writers should first verify the file signature, manifest version and resource digests. Start with a copy of your document.
 
 [Ink, coordinates and SVG](docs/format/INK.md) · [Library backups, databases and queries](docs/format/BACKUP.md) · [Two hand-written JSON files](Examples/Hello/)
 
@@ -220,6 +220,8 @@ The Python source code in `Tools/` is licensed under the [Mozilla Public License
 ## Ink synchronization
 
 The optional merge metadata belongs to a working package. The page objects contain the complete visible document. A v0.2 file stores one binary plist in `inkClock`. A v0.3 file stores one immutable object per page and lists `{sha256, size}` under `pageInkClocks`; manifest version 14 marks that layout. Version 15 changes each page clock object to `{strokes, objects}` and adds hybrid-logical timestamps. An older app rejects the newer version instead of ignoring the clock. New writers do not emit `inkClock`. The extractor preserves the original manifest in `manifest.plist`, omits both clock fields from editable JSON, and ignores the clock objects because they are not in the entry list. Exchange files omit them.
+
+In 0.5.4, a page with no stroke history and only the initial empty layer order and locks can omit its entry in `pageInkClocks`. A missing entry leaves the page content intact. Writers must preserve deletion markers and the history of edits that return the layer order or locks to an empty value.
 
 For `inkClock`, the outer plist array alternates page UUIDs and their registers. For `pageInkClocks`, each v15 or v16 clock object is one page archive with a `strokes` register and an `objects` register. Each stroke register array alternates an original stroke UUID and a dictionary. Group partial-erase fragments under their original `fragmentOf` UUID. Each object register key is `image:<uuid>`, `shape:<uuid>`, `text:<uuid>`, `order` or `locks`. The special page UUID `00000000-0000-0000-0000-00000000A0D0` holds `clip:<uuid>` and `cue:<uuid>`. Each dictionary holds the following fields.
 

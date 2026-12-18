@@ -4,7 +4,7 @@ import Foundation
 /// A length-delimited, uncompressed document stream. External bytes never determine a filesystem path.
 package enum NativePackage {
     package enum Kind: String, Codable { case page, pdf, image, audio }
-    package struct Entry: Codable {
+    package struct Entry: Codable, Equatable {
         package let kind: Kind
         package let key, sha256: String
         package let size: Int
