@@ -557,6 +557,62 @@ extension LiveInkTests {
         XCTAssertEqual(result.pages[0].strokes.count,1)
     }
 
+    func testUndoCreateShapeKeepsPublishedLayerClockConsistent() async throws {
+        let base = try NativePackage.directory()
+        defer { try? FileManager.default.removeItem(at:base) }
+        let cloud = base.appendingPathComponent("One/com~apple~CloudDocs")
+        try FileManager.default.createDirectory(at:cloud,withIntermediateDirectories:true)
+        let a = try NotebookStore(root:base.appendingPathComponent("A"))
+        let doc = try await a.createBlank(title:"Shapes")
+        let page = doc.pages[0]
+        let firstStroke = try mark(20), secondStroke = try mark(40)
+        try await a.append(firstStroke,to:page.id)
+        try await a.append(secondStroke,to:page.id)
+        let firstRef = LayerRef(.ink,firstStroke.id), secondRef = LayerRef(.ink,secondStroke.id)
+        _ = try await a.edit(doc,.reorderLayer(page:page.id,target:firstRef,order:[firstRef,secondRef],move:.front))
+        let first = try await a.createWorkingFile(doc.id,in:cloud,external:true)
+        let second = base.appendingPathComponent("Two/com~apple~CloudDocs/Shapes.notegoose")
+        try FileManager.default.createDirectory(at:second.deletingLastPathComponent(),withIntermediateDirectories:true)
+        try FileManager.default.copyItem(at:first,to:second)
+        let b = try NotebookStore(root:base.appendingPathComponent("B"))
+        _ = try await b.openWorkingFile(second,external:true){_ in []}
+        // Create and sync a shape so both replicas carry its object clock.
+        let shape = PageShape(kind:.line,start:Point(40,40),end:Point(120,80))
+        _ = try await a.edit(try await a.notebook(doc.id),.createShape(page:page.id,object:shape))
+        try await a.saveWorkingFile(doc.id)
+        try FileManager.default.removeItem(at:second)
+        try FileManager.default.copyItem(at:first,to:second)
+        _ = try await b.refreshExternalInk(doc.id)
+        let shapeOnB = try await b.snapshot(doc.id)
+        XCTAssertEqual(shapeOnB.pages[0].shapes.count,1)
+        // Undo removes the shape but intentionally keeps its layer slot in
+        // SQLite for redo. The published page and its layer clock must agree.
+        _ = try await a.edit(try await a.notebook(doc.id),.undo)
+        try await a.saveWorkingFile(doc.id)
+        let receivedStroke = try mark(100)
+        try await b.append(receivedStroke,to:page.id)
+        try await b.saveWorkingFile(doc.id)
+        // Deliver B's branch to A, then A's merged publication back to B.
+        try FileManager.default.removeItem(at:first)
+        try FileManager.default.copyItem(at:second,to:first)
+        _ = try await a.refreshExternalInk(doc.id)
+        let merged = try await a.snapshot(doc.id)
+        XCTAssertTrue(merged.pages[0].shapes.isEmpty)
+        XCTAssertEqual(Set(merged.pages[0].strokes.map(\.id)),[firstStroke.id,secondStroke.id,receivedStroke.id])
+        try FileManager.default.removeItem(at:second)
+        try FileManager.default.copyItem(at:first,to:second)
+        _ = try await b.refreshExternalInk(doc.id)
+        let onB = try await b.snapshot(doc.id)
+        XCTAssertTrue(onB.pages[0].shapes.isEmpty)
+        XCTAssertEqual(Set(onB.pages[0].strokes.map(\.id)),[firstStroke.id,secondStroke.id,receivedStroke.id])
+        // A fresh replica must merge the same publication without layer slots.
+        let c = try NotebookStore(root:base.appendingPathComponent("C"))
+        let opened = try await c.openWorkingFile(first){_ in []}
+        let onC = try await c.snapshot(opened.id)
+        XCTAssertTrue(onC.pages[0].shapes.isEmpty)
+        XCTAssertEqual(Set(onC.pages[0].strokes.map(\.id)),[firstStroke.id,secondStroke.id,receivedStroke.id])
+    }
+
     func testLegacySingleBlobClockStillDecodes() async throws {
         let page = NotePage(mapping:try PageMapping(crop:PageBox(x:0,y:0,width:600,height:800)),sourceIndex:nil)
         let note = Notebook(title:"Legacy",sourceHash:nil,pages:[page])

@@ -177,9 +177,10 @@ final class PencilSurface: UIView {
     required init?(coder: NSCoder) { fatalError("Programmatic view") }
 
     func display(_ strokes: [Stroke], brush: Brush) {
-        guard saved != strokes || self.brush != brush else { return }
+        let strokesChanged = saved != strokes
+        guard strokesChanged || self.brush != brush else { return }
         defer {
-            if erases || partial || !submitted.isEmpty {
+            if strokesChanged, erases || partial || !submitted.isEmpty {
                 prepareEraser()
                 if !submitted.isEmpty || currentSweep != nil { redrawEraser() }
             }

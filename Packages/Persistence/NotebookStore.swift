@@ -657,8 +657,11 @@ public actor NotebookStore {
 
     func committedPage(_ page:NotePage) throws -> CommittedPage {
         let content = try readContent(on:page.id)
+        let raw = CommittedPage(page:page,strokes:content.strokes,textBoxes:content.textBoxes,images:content.images,
+                                shapes:content.shapes,layerOrder:content.layerOrder,lockedRefs:content.lockedRefs)
         return CommittedPage(page:page,strokes:content.strokes,textBoxes:content.textBoxes,images:content.images,
-                             shapes:content.shapes,layerOrder:content.layerOrder,lockedRefs:content.lockedRefs)
+                             shapes:content.shapes,layerOrder:raw.canonicalLayerOrder,
+                             lockedRefs:Set(raw.canonicalLockedRefs))
     }
 
     public func snapshot(_ documentID: UUID, pages selectedIDs: [UUID]? = nil) throws -> DocumentSnapshot {

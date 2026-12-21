@@ -2,7 +2,7 @@
 
 **Your notes should outlive the app.** You can read, edit and rebuild an individual notebook independently. You can also extract the original PDFs, stored images and audio, page order, text, stroke samples and vector outlines separately. A compatible implementation can do all of this without launching NoteGoose, contacting a server or obtaining a decryption key.
 
-This specification covers files written by NoteGoose 0.5.4 (build 13). The container signature uses version 1. Notebook manifests support versions 1 through 16. The app uses SQLite schema 33 for notebook content and 3 for reading state. The bundled sample backup retains schemas 32 and 3. These versions are independent. Readers and writers should first verify the file signature, manifest version and resource digests. Start with a copy of your document.
+This specification covers files written by NoteGoose 0.5.6 (build 15). The container signature uses version 1. Notebook manifests support versions 1 through 16. The app uses SQLite schema 33 for notebook content and 3 for reading state. The bundled sample backup retains schemas 32 and 3. These versions are independent. Readers and writers should first verify the file signature, manifest version and resource digests. Start with a copy of your document.
 
 [Ink, coordinates and SVG](docs/format/INK.md) · [Library backups, databases and queries](docs/format/BACKUP.md) · [Two hand-written JSON files](Examples/Hello/)
 

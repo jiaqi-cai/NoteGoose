@@ -293,7 +293,7 @@ struct NotebookEditor: View {
 
 
     private func pencilAction(_ action: UIPencilPreferredAction) {
-        guard !readOnly, !library.working, library.unsaved == 0, viewport.view?.hasInlineTextDraft != true, imageImport == nil, preview == nil,
+        guard !readOnly, viewport.view?.hasInlineTextDraft != true, imageImport == nil, preview == nil,
               navigationStart == nil, !sharing, !tabsOpen, !audioPanel, !settings, !favoriteSheet, colorTarget == nil, rotationTarget == nil, editingLink == nil, elementShelf == nil, layerSelection == nil, imageSelection == nil, selectedShape == nil,
               !jumpSheet, !addOptions, !templateShelf, !pageGrid, !importingPages else { return }
         switch action {
@@ -853,7 +853,7 @@ struct NotebookEditor: View {
                     .accessibilityLabel("更多编辑工具")
                 }
             }
-        }.disabled(library.working)
+        }
     }
     private var navigationDock: some View {
         EditorGlassGroup {

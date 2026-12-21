@@ -7,7 +7,7 @@ swift test -c debug --filter DataIntegrityTests
 swift test -c release --filter DataIntegrityTests
 ```
 
-Expect **178 XCTest cases with zero failures and zero skips** in each configuration. Each case creates its own temporary library and generates the documents, images or PDFs it needs. The tests run offline, without a signing identity, simulator, iPad or personal notebooks.
+Expect **179 XCTest cases with zero failures and zero skips** in each configuration. Each case creates its own temporary library and generates the documents, images or PDFs it needs. The tests run offline, without a signing identity, simulator, iPad or personal notebooks.
 
 ## What the tests check
 
@@ -20,7 +20,7 @@ Expect **178 XCTest cases with zero failures and zero skips** in each configurat
 | [Two windows](Tests/DataIntegrity/WindowPublicationTests.swift) | 1 | Reopening a notebook while another session saves its reading position preserves both positions, the ink and a single copy of the notebook. |
 | [Stroke geometry](Tests/DataIntegrity/LiveInkTests.swift) | 2 | The final stroke retains its visible geometry through lift and late input estimates. Dots stay visible. |
 | [Ink merging and recovery](Tests/DataIntegrity/CloudInkMergeTests.swift) | 4 | Two sets of additions survive equal revision numbers. Remote deletion leaves prior undo available. Save and backup preserve erasures and recoverable PDF versions. |
-| [Concurrent edits](Tests/DataIntegrity/LiveInkPeerTests.swift) | 13 | Two independent stores converge after incomplete transfers, moves, color changes, partial and whole erasures, undo, replay, conflicts, a 200,000-stroke clock, the legacy clock, identical images and audio, two different images and recordings, concurrent image moves with HLC history, and image deletion plus ink on the other iPad. |
+| [Concurrent edits](Tests/DataIntegrity/LiveInkPeerTests.swift) | 14 | Two independent stores converge after incomplete transfers, moves, color changes, partial and whole erasures, undo, replay, conflicts, a 200,000-stroke clock, the legacy clock, identical images and audio, two different images and recordings, concurrent image moves with HLC history, image deletion plus ink on the other iPad, and undoing a created shape with a consistent layer clock. |
 | [Batch ink commit](Tests/DataIntegrity/BatchInkTests.swift) | 1 | Finished strokes reach SQLite in one transaction before any file publication. A missing audio link is dropped without losing the stroke. |
 | [Backup retention](Tests/DataIntegrity/FolderBackupRetentionTests.swift) | 1 | Nine automatic backups leave seven app-created files. A manually placed backup is never removed. |
 | [Page history on disk](Tests/DataIntegrity/PageStructureClosedLoopTests.swift) | 1 | Page edits, embedded images and recovery data survive a save and a fresh open. |
@@ -51,7 +51,7 @@ python3 -B Tools/check_zip_concurrency.py
 
 The test builds the C library in a temporary directory and calls `ng_unzip` and `ng_unzip_status` directly. For each of Stored and Deflate, Python first verifies eight distinct 8 MiB payloads and their CRCs. Expect 8/8 serial and 16/16 parallel calls per method, with zero CRC failures and zero incorrect outputs. Each parallel round starts eight workers together and checks the extracted bytes against the original SHA-256 digests in separate directories.
 
-The test also covers mixed archives, cancellation during a write, path traversal, the extraction budget and invalid CRCs. These checks use the numeric status codes declared in `zip_archive.h`. It runs separately from the 178 Swift tests.
+The test also covers mixed archives, cancellation during a write, path traversal, the extraction budget and invalid CRCs. These checks use the numeric status codes declared in `zip_archive.h`. It runs separately from the 179 Swift tests.
 
 ## Scope
 

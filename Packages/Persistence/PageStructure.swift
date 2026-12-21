@@ -276,8 +276,8 @@ extension NotebookStore {
             textBoxes: page.textBoxes,
             images: page.images,
             shapes: page.shapes,
-            layerOrder: page.layerOrder,
-            lockedRefs: Array(page.lockedRefs ?? []).sorted {
+            layerOrder: page.canonicalLayerOrder,
+            lockedRefs: page.canonicalLockedRefs.sorted {
                 $0.kind.rawValue == $1.kind.rawValue ? $0.id.uuidString < $1.id.uuidString : $0.kind.rawValue < $1.kind.rawValue
             })
         let encoder = PropertyListEncoder()
@@ -458,7 +458,7 @@ extension NotebookStore {
     }
 
     private func updateMergeStateAfterEdit(document: UUID, before: Notebook, after: Notebook,
-                                          movedTargets: Set<UUID>) throws {
+                                          movedTargets: Set<UUID>, hashes: [UUID: String]) throws {
         let clock = try structureClock(for: document)
         let tombstoneData = try db.query("SELECT tombstones FROM doc_sync WHERE doc=?",
                                          [.text(document.uuidString)],
@@ -482,8 +482,14 @@ extension NotebookStore {
 
         for page in after.pages {
             let key = page.id.uuidString
-            let content = try committedPage(page)
-            let hash = try structureContentHash(content)
+            let hash: String
+            if let known = hashes[page.id] {
+                hash = known
+            } else if let stored = state.pages[key]?.content.display, !stored.isEmpty {
+                hash = stored
+            } else {
+                hash = try structureContentHash(try committedPage(page))
+            }
             if var record = state.pages[key] {
                 var touched = false
                 if record.content.display != hash {
@@ -522,7 +528,7 @@ extension NotebookStore {
         try saveMergeState(state, for: document)
     }
 
-    private func updateMergeStateStroke(document: UUID, page: NotePage, in note: Notebook) throws {
+    private func updateMergeStateStroke(document: UUID, page: NotePage, in note: Notebook, hash: String) throws {
         var state = try ensureMergeState(for: document, note: note, advanceClock: false)
         let clock = try structureClock(for: document)
         let replica = try structureReplica(for: document) ?? ""
@@ -530,7 +536,6 @@ extension NotebookStore {
         let context = SyncVersionVector.joined(state.clock, SyncVersionVector(clock.values))
         state.clock = context
         let key = page.id.uuidString
-        let hash = try structureContentHash(try committedPage(page))
         var record = state.pages[key] ?? SyncPageState()
         record.visibility.write(.live, dot: dot, context: context)
         record.content.write(hash, dot: dot, context: context)
@@ -736,7 +741,7 @@ extension NotebookStore {
                       .blob(try structureEncoder.encode(pageValue)),
                       .blob(Data(structureOrderString(note.pages.firstIndex(where: { $0.id == page }) ?? 0).utf8)),
                       .text(page.uuidString)])
-            try updateMergeStateStroke(document: document, page: pageValue, in: note)
+            try updateMergeStateStroke(document: document, page: pageValue, in: note, hash: hash)
         }
     }
 
@@ -784,15 +789,18 @@ extension NotebookStore {
     /// After every PageCommand, synchronize geometry, order and content hashes
     /// for all pages. One operation bumps the document clock once even when it
     /// changes multiple pages. Remote installation must not call this helper.
+    /// `contentPages` names the pages whose committed content may have changed.
+    /// Other pages reuse their verified stamp instead of re-reading and
+    /// re-encoding every stroke in the notebook on each edit. Passing nil keeps
+    /// the conservative full scan for compound operations.
     func syncStructureAfterEdit(document: UUID, before: Notebook, after: Notebook,
-                                movedTargets: Set<UUID> = []) throws {
+                                movedTargets: Set<UUID> = [], contentPages: Set<UUID>? = nil) throws {
         try ensureStructureRows(document: document, pages: after.pages.map(\.id))
         let orderChanged = before.pages.map(\.id) != after.pages.map(\.id)
         var changed = orderChanged || before.contents != after.contents || before.coverPageID != after.coverPageID
-        var rows = [(UUID, NotePage, Data, Data, Data)]()
+        var rows = [(id:UUID, geometry:Data, hash:String, order:Data)]()
+        rows.reserveCapacity(after.pages.count)
         for (index, page) in after.pages.enumerated() {
-            let content = try committedPage(page)
-            let hash = try structureContentHash(content)
             let stored = try db.query("SELECT geometry,content,ordering FROM page_sync WHERE page=?",
                                       [.text(page.id.uuidString)],
                                       read: { (Database.data($0,0), Database.data($0,1), Database.data($0,2)) }).first
@@ -800,25 +808,28 @@ extension NotebookStore {
             let storedGeometry = stored.flatMap { try? decoder.decode(NotePage.self, from: $0.0) }
             let storedOrder = stored.flatMap { String(data: $0.2, encoding: .utf8) }
             let order = structureOrderString(index)
+            let hash: String
+            if let contentPages, !contentPages.contains(page.id), let storedHash, !storedHash.isEmpty {
+                hash = storedHash
+            } else {
+                hash = try structureContentHash(try committedPage(page))
+            }
             if storedHash != hash || storedGeometry != page || storedOrder != order { changed = true }
-            rows.append((page.id, page,
-                         try structureEncoder.encode(page),
-                         try encoder.encode(StructureContentStamp(clock: try structureClock(for: document), hash: hash)),
-                         Data(order.utf8)))
+            rows.append((page.id, try structureEncoder.encode(page), hash, Data(order.utf8)))
         }
         guard changed else { return }
         try bumpStructure(document: document, page: nil)
         let clock = try structureClock(for: document)
+        var hashes = [UUID: String]()
+        hashes.reserveCapacity(rows.count)
         for row in rows {
-            let stamp = StructureContentStamp(clock: clock, hash: try {
-                let content = try committedPage(row.1)
-                return try structureContentHash(content)
-            }())
+            hashes[row.id] = row.hash
+            let stamp = StructureContentStamp(clock: clock, hash: row.hash)
             try db.run("UPDATE page_sync SET geometry=?,content=?,ordering=? WHERE page=?",
-                       [.blob(row.2), .blob(try encoder.encode(stamp)), .blob(row.4), .text(row.0.uuidString)])
+                       [.blob(row.geometry), .blob(try encoder.encode(stamp)), .blob(row.order), .text(row.id.uuidString)])
         }
         try updateMergeStateAfterEdit(document: document, before: before, after: after,
-                                      movedTargets: movedTargets)
+                                      movedTargets: movedTargets, hashes: hashes)
     }
 
     /// Rebuild the page_sync projection from a chosen merged state without

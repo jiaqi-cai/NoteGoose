@@ -39,6 +39,23 @@ struct InkStamp: Codable, Equatable, Sendable {
     }
 }
 
+extension CommittedPage {
+    /// Undo keeps slots for removed non-ink objects so they can return in
+    /// place. Published pages and their layer clocks carry only ink slots and
+    /// live non-ink objects; both sides must hash the same projection.
+    var canonicalLayerOrder: [LayerRef] {
+        let live = Set(images.map { LayerRef(.image,$0.id) } + shapes.map { LayerRef(.shape,$0.id) }
+                       + textBoxes.map { LayerRef(.text,$0.id) })
+        return layerOrder.filter { $0.kind == .ink || live.contains($0) }
+    }
+
+    var canonicalLockedRefs: [LayerRef] {
+        let live = Set(images.map { LayerRef(.image,$0.id) } + shapes.map { LayerRef(.shape,$0.id) }
+                       + textBoxes.map { LayerRef(.text,$0.id) })
+        return (lockedRefs ?? []).filter { $0.kind == .ink || live.contains($0) }
+    }
+}
+
 typealias PageClock = [UUID:InkStamp]
 typealias InkClock = [UUID:PageClock]
 typealias PageObjects = [String:InkStamp]
@@ -263,6 +280,15 @@ extension NotebookStore {
             let hash = Data(SHA256.hash(data:data))
             if let old = records[key] {
                 if old.hash == hash { continue }
+                if !local, key == "order" || key == "locks" {
+                    // Earlier builds advanced the layer clock before removing
+                    // undo-only non-ink slots from the published page. Treat
+                    // the verified page value as a correction of that legacy
+                    // register instead of rejecting the whole notebook.
+                    records[key] = InkStamp(position:old.position,generation:old.generation,hash:hash,
+                                            parent:old.parent,visibility:old.visibility,time:old.time)
+                    continue
+                }
                 guard local else { throw NativePackage.invalid }
                 records[key] = InkStamp(position:old.position,generation:old.generation+1,hash:hash,
                                         parent:old.hash,visibility:old.hash.isEmpty ? old.visibility+1 : old.visibility,
@@ -323,8 +349,8 @@ extension NotebookStore {
         for image in page.images { objects["image:"+image.id.uuidString] = try encoder.encode(image) }
         for shape in page.shapes { objects["shape:"+shape.id.uuidString] = try encoder.encode(shape) }
         for box in page.textBoxes { objects["text:"+box.id.uuidString] = try encoder.encode(box) }
-        objects["order"] = try encoder.encode(page.layerOrder)
-        let locks = Array(page.lockedRefs ?? []).sorted {
+        objects["order"] = try encoder.encode(page.canonicalLayerOrder)
+        let locks = page.canonicalLockedRefs.sorted {
             $0.kind.rawValue == $1.kind.rawValue ? $0.id.uuidString < $1.id.uuidString : $0.kind.rawValue < $1.kind.rawValue
         }
         objects["locks"] = try encoder.encode(locks)
@@ -695,7 +721,8 @@ extension NotebookStore {
     /// carried through unchanged while the stroke registers merge.
     static func sameNonInk(_ a:CommittedPage, _ b:CommittedPage) -> Bool {
         a.page == b.page && a.textBoxes == b.textBoxes && a.shapes == b.shapes &&
-        a.images == b.images && a.layerOrder == b.layerOrder && a.lockedRefs == b.lockedRefs
+        a.images == b.images && a.canonicalLayerOrder == b.canonicalLayerOrder &&
+        Set(a.canonicalLockedRefs) == Set(b.canonicalLockedRefs)
     }
 
     func sameAudio(_ note:Notebook, _ manifest:NativePackage.Manifest) throws -> Bool {

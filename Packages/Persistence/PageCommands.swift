@@ -51,6 +51,55 @@ private enum PageInverse: Codable {
     case restorePages([SavedPage])
     case remove(UUID)
     case restore(NotePage, at: Int, strokes: [Stroke])
+
+    /// Pages whose committed content (strokes or objects) may change when this
+    /// effect is applied. Geometry, order and metadata alone never require
+    /// re-encoding every page's content.
+    var contentPages: Set<UUID> {
+        switch self {
+        case let .link(page, _, _), let .locks(page, _), let .objects(page, _, _, _),
+             let .exchangeInk(page, _, _), let .replaceInk(page, _),
+             let .restoreStrokes(page, _), let .removeStrokes(page, _),
+             let .layers(page, _), let .shape(page, _, _), let .image(page, _, _),
+             let .textBox(page, _, _):
+            return [page]
+        case let .pageGeometry(page, _), let .restore(page, _, _):
+            return [page.id]
+        case let .restorePages(saved):
+            return Set(saved.map(\.page.id))
+        default:
+            return []
+        }
+    }
+}
+
+private func contentPages(for command: PageCommand) -> Set<UUID>? {
+    switch command {
+    case .editContents, .updateBookmark, .move, .insert, .insertPDF, .duplicate,
+         .insertTemplate, .duplicatePages, .movePages, .deletePages, .delete,
+         .attachAudio, .removeAudio, .undo, .redo:
+        return []
+    case .transferPages:
+        // Transferred pages keep their verified content; a fresh replacement
+        // page has no stamp yet and is hashed individually by the caller.
+        return []
+    case let .resizePage(page, _), let .rotatePage(page, _),
+         let .translateStrokes(page, _, _), let .highlightPassage(page, _, _, _, _),
+         let .partialErase(page, _, _, _, _), let .recolorObjects(page, _, _),
+         let .rotateObjects(page, _, _), let .scaleObjects(page, _, _),
+         let .moveObjects(page, _, _), let .deleteObjects(page, _),
+         let .insertElement(page, _), let .pasteObjects(page, _),
+         let .pasteInk(page, _), let .setObjectLink(page, _, _),
+         let .setLocked(page, _, _), let .recognizeShape(page, _),
+         let .createShape(page, _), let .moveShape(page, _, _),
+         let .placeLayer(page, _, _, _), let .reorderLayer(page, _, _, _),
+         let .scaleShape(page, _, _), let .insertImage(page, _),
+         let .moveImage(page, _, _), let .scaleImage(page, _, _),
+         let .createTextBox(page, _), let .updateTextBox(page, _, _),
+         let .scaleInk(page, _, _), let .recolorInk(page, _, _),
+         let .deleteInk(page, _), let .eraseStrokes(page, _):
+        return [page]
+    }
 }
 
 private struct PageOperation: Codable {
@@ -406,6 +455,7 @@ extension NotebookStore {
             }
 
             let focus: UUID, inverse: PageInverse?, name: String, target: UUID
+            var appliedEffect: PageInverse?
             try checkLockedTargets(command)
             switch command {
             case let .attachAudio(page,clip):
@@ -868,11 +918,13 @@ extension NotebookStore {
                               UUID(uuidString:String(cString:sqlite3_column_text($0,0)))
                           }).first ?? nil else { throw NoteError.invalid("找不到待撤销笔画") }
                     let result = try apply(.removeStrokes(page:page,ids:[id]))
+                    appliedEffect = .removeStrokes(page:page,ids:[id])
                     focus = page
                     entry = RedoEntry(effect:result.reverse, focus:page)
                 } else {
                     let previous = try decoder.decode(PageOperation.self,from:op.3)
                     guard let effect = previous.inverse else { throw NoteError.invalid("逆操作缺失") }
+                    appliedEffect = effect
                     let result = try apply(effect)
                     switch previous.request {
                     case .duplicate(let anchor), .insert(let anchor, _, _), .insertTemplate(let anchor,_,_): focus = anchor
@@ -889,6 +941,7 @@ extension NotebookStore {
                                              [document],read:{ (String(cString:sqlite3_column_text($0,0)), Database.data($0,1)) }).first,
                       let operation = UUID(uuidString:row.0) else { throw NoteError.invalid("没有可重做的编辑") }
                 let entry = try decoder.decode(RedoEntry.self,from:row.1)
+                appliedEffect = entry.effect
                 _ = try apply(entry.effect)
                 _ = try index(entry.focus)
                 focus = entry.focus
@@ -917,8 +970,15 @@ extension NotebookStore {
             default:
                 movedTargets = []
             }
+            let changedContent: Set<UUID>?
+            switch command {
+            case .undo, .redo:
+                changedContent = appliedEffect?.contentPages
+            default:
+                changedContent = contentPages(for: command)
+            }
             try syncStructureAfterEdit(document: current.id, before: current, after: note,
-                                       movedTargets: movedTargets)
+                                       movedTargets: movedTargets, contentPages: changedContent)
             return PageEditResult(notebook:note,focus:focus,canUndo:try canUndo(note.id),canRedo:try canRedo(note.id),selectedRefs:op.selection)
         }
     }
@@ -961,7 +1021,7 @@ extension NotebookStore {
             INSERT INTO operations(id,doc,revision,command,target,detail)
             SELECT ?,id,revision,'recoverInkPage',?,? FROM docs WHERE id=?
             """, [.text(UUID().uuidString), source, .blob(try encoder.encode(operation)), owner])
-        try syncStructureAfterEdit(document: note.id, before: note, after: updated)
+        try syncStructureAfterEdit(document: note.id, before: note, after: updated, contentPages: [page.id])
         return page
     }
 
